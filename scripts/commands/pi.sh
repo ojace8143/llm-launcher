@@ -475,67 +475,20 @@ pi_render_config() {
     local provider="$1" provider_name="$2" base_url="$3"
     local model_query="$4" max_output="$5" reasoning="$6"
 
-    local -a files=()
-    if [[ -n "$model_query" ]]; then
-        local resolved
-        resolved="$(resolve_model_or_alias "$model_query")" || {
-            err "Model not found: $model_query"
-            return 1
-        }
-        [[ -n "$resolved" ]] || return 1
-        resolved="$(absolute_model_path "$resolved")" || {
-            err "Unable to resolve model path: $resolved"
-            return 1
-        }
-        [[ -f "$resolved" ]] || {
-            err "Model not found: $resolved"
-            return 1
-        }
-        files=("$resolved")
-    else
-        local -a names=()
-        mapfile -t names < <(list_models)
-        if (( ${#names[@]} == 0 )); then
-            err "No .gguf models found in ${MODEL_DIR:-models}"
-            return 1
-        fi
-        local model_dir="$MODEL_DIR"
-        if [[ "$model_dir" != /* ]]; then
-            model_dir="$(cd "$model_dir" 2>/dev/null && pwd)" || {
-                err "Unable to resolve model directory: $MODEL_DIR"
-                return 1
-            }
-        fi
-        local name
-        for name in "${names[@]}"; do
-            files+=("$model_dir/$name")
-        done
-    fi
+    local entries
+    entries="$(list_model_entries "$model_query")" || return 1
+    [[ -n "$entries" ]] || {
+        err "No models found for ${model_query:-${MODEL_DIR:-models}}"
+        return 1
+    }
 
     local -a ids=() contexts=() displays=()
-    local -A seen=()
-    local file id stem context
-    for file in "${files[@]}"; do
-        id="$(alias_for_model "$file")"
-        if [[ -n "${seen[$id]:-}" ]]; then
-            err "Duplicate model ID '$id' for $file and ${seen[$id]}"
-            return 1
-        fi
-        seen[$id]="$file"
-
-        stem="${file##*/}"
-        stem="${stem%.gguf}"
-        if [[ "$id" == "$stem" ]]; then
-            displays+=("$stem")
-        else
-            displays+=("$id ($stem)")
-        fi
+    local id display context
+    while IFS=$'\t' read -r id display context _; do
         ids+=("$id")
-
-        context="$(context_for_model "$file")"
-        [[ "$context" =~ ^[0-9]+$ ]] || context=""
+        displays+=("$display")
         contexts+=("$context")
-    done
+    done <<<"$entries"
 
     printf '{\n'
     # "$schema" is a literal JSON key, not a shell variable.
@@ -570,10 +523,16 @@ pi_render_config() {
         output_limit="$max_output"
         if [[ -n "${contexts[$i]}" ]]; then
             local context_limit="${contexts[$i]}"
-            local quarter=$(( context_limit / 4 ))
-            (( quarter < 512 )) && quarter=512
-            if (( output_limit > quarter )); then
-                output_limit="$quarter"
+            local context_cap=$(( context_limit / 4 ))
+            # pi reserves a fixed 4096 tokens for safety. On a 16K window a
+            # quarter of the context leaves only 4096 for the answer, so small
+            # windows get half instead.
+            if (( context_limit <= 32768 )); then
+                context_cap=$(( context_limit / 2 ))
+            fi
+            (( context_cap < 512 )) && context_cap=512
+            if (( output_limit > context_cap )); then
+                output_limit="$context_cap"
             fi
             printf ',\n          "contextWindow": %s' "$context_limit"
         fi
@@ -595,6 +554,7 @@ Generate a pi (pi.dev) provider configuration for the local llama-server.
 
   llm pi config                 Print a provider snippet for all models
   llm pi config --model NAME    Generate a snippet for one model
+  llm pi config --model N@V     Limit to one named profile
   llm pi config --write         Write to ~/.pi/agent/models.json
   llm pi config --merge         Merge into ~/.pi/agent/models.json
   llm pi config --output PATH   Write or merge at PATH

@@ -45,27 +45,35 @@ models_list() {
 
     local default="${DEFAULT_MODEL:-(none)}"
     local default_name=""
-    if [[ -n "${DEFAULT_MODEL:-}" ]]; then
-        default_name="${codenames[$DEFAULT_MODEL]:-}"
+    local default_model="${DEFAULT_MODEL%@*}"
+    if [[ -n "$default_model" ]]; then
+        default_name="${codenames[$default_model]:-}"
     fi
     [[ -n "$default_name" ]] && default+=" [$default_name]"
     printf '  %-18s %s\n' "Default" "$default"
     echo
 
-    local m marker
+    local m marker v
+    local -a variants=()
     for m in "${models[@]}"; do
         marker=""
         if [[ -n "${codenames[$m]:-}" ]]; then
             marker+=" ${CYAN}[${codenames[$m]}]${NC}"
         fi
-        [[ -f "$(profile_path "$m")" ]] && marker+=" ${DIM}[profile]${NC}"
-        if [[ "$m" == "${DEFAULT_MODEL:-}" ]]; then
+        [[ -f "$(profile_path "$m" "")" ]] && marker+=" ${DIM}[profile]${NC}"
+        if [[ "$m" == "$default_model" ]]; then
             printf '  %s* %s%s%s\n' "$GREEN" "$m" "$NC" "$marker"
         else
             printf '    %s%s\n' "$m" "$marker"
         fi
+
+        mapfile -t variants < <(profile_variants "$m")
+        for v in "${variants[@]}"; do
+            printf '        %s- %s%s\n' "$DIM" "$v" "$NC"
+        done
     done
-    printf '\n  %sConfigure per model with: llm models config <model>%s\n' "$DIM" "$NC"
+    printf '\n  %sNamed profiles: <model>@<variant> or llm serve <model> --profile <variant>%s\n' "$DIM" "$NC"
+    printf '  %sConfigure per model with: llm models config <model>%s\n' "$DIM" "$NC"
 }
 
 models_download() {
@@ -159,12 +167,24 @@ models_remove() {
 
 models_info() {
     local name="${1:-}"
-    [[ -n "$name" ]] || { err "Usage: llm models info <name>"; return 2; }
+    [[ -n "$name" ]] || { err "Usage: llm models info <name>[@<variant>]"; return 2; }
+
+    local query variant
+    IFS=$'\t' read -r query variant <<<"$(split_model_variant "$name")"
+
     local resolved
-    resolved="$(resolve_model_or_alias "$name")" || { err "Model not found: $name"; return 1; }
+    resolved="$(resolve_model_or_alias "$query")" || { err "Model not found: $query"; return 1; }
     [[ -n "$resolved" ]] || return 1
     [[ "$resolved" != /* ]] && resolved="$MODEL_DIR/$resolved"
     [[ -f "$resolved" ]] || { err "Model not found: $resolved"; return 1; }
+
+    local -a variants=()
+    mapfile -t variants < <(profile_variants "$resolved")
+    if [[ -n "$variant" ]]; then
+        PROFILE_VARIANT="$(select_profile_variant "$resolved" "$variant")" || return 1
+    else
+        PROFILE_VARIANT=""
+    fi
 
     local size
     size="$(du -h "$resolved" | cut -f1)"
@@ -172,13 +192,22 @@ models_info() {
     printf '  %-18s %s\n' "Name" "${resolved##*/}"
     printf '  %-18s %s\n' "Path" "$resolved"
     printf '  %-18s %s\n' "Size" "$size"
-    printf '  %-18s %s\n' "Default" "$([[ "${resolved##*/}" == "${DEFAULT_MODEL:-}" ]] && echo yes || echo no)"
-    printf '  %-18s %s\n' "API alias" "$(alias_for_model "$resolved")"
+    printf '  %-18s %s\n' "Default" "$([[ "${resolved##*/}" == "${DEFAULT_MODEL%@*}" ]] && echo yes || echo no)"
+    printf '  %-18s %s\n' "API alias" "$([[ -n "$PROFILE_VARIANT" ]] && printf '%s.%s' "$(alias_for_model "$resolved")" "$PROFILE_VARIANT" || alias_for_model "$resolved")"
     local profile
     profile="$(profile_path "$resolved")"
     printf '  %-18s %s\n' "Profile" "$([[ -f "$profile" ]] && echo "$profile" || echo "(none)")"
+    if (( ${#variants[@]} > 0 )); then
+        local joined="" v
+        for v in "${variants[@]}"; do
+            [[ -n "$joined" ]] && joined+=", "
+            joined+="$v"
+        done
+        printf '  %-18s %s\n' "Variants" "$joined"
+    fi
 
     (
+        PROFILE_VARIANT="${PROFILE_VARIANT:-}"
         load_profile "$resolved"
         local devices="${DEVICE:-(CPU / auto)}"
         [[ "$devices" == "none" || "$devices" == "cpu" ]] && devices="CPU only"
@@ -197,10 +226,28 @@ models_info() {
 }
 
 models_config() {
-    local query="${1:-}"
-    case "$query" in
-        -h|--help|help) help_models; return 0 ;;
-    esac
+    local profile="" all=0
+    local -a positional=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help|help) help_models; return 0 ;;
+            --profile)
+                [[ $# -ge 2 ]] || { err "--profile requires a value"; return 2; }
+                profile="$2"; shift ;;
+            --profile=*) profile="${1#*=}" ;;
+            --all|-a) all=1 ;;
+            *) positional+=("$1") ;;
+        esac
+        shift
+    done
+
+    local query="${positional[0]:-}"
+    local action="${positional[1]:-interactive}"
+    local -a action_args=()
+    if (( ${#positional[@]} > 2 )); then
+        action_args=("${positional[@]:2}")
+    fi
+
     if [[ -z "$query" ]]; then
         query="$(pick_model)" || return 1
         [[ -n "$query" ]] || return 0
@@ -211,8 +258,15 @@ models_config() {
                 return 2
                 ;;
         esac
-        shift
     fi
+
+    local at_variant
+    IFS=$'\t' read -r query at_variant <<<"$(split_model_variant "$query")"
+    if [[ -n "$profile" && -n "$at_variant" && "$profile" != "$at_variant" ]]; then
+        err "Conflicting profiles: --profile $profile and @$at_variant"
+        return 2
+    fi
+    [[ -n "$profile" ]] || profile="$at_variant"
 
     local resolved
     resolved="$(resolve_model_or_alias "$query")" || {
@@ -229,15 +283,35 @@ models_config() {
         return 1
     }
 
-    local action="${1:-interactive}"
-    [[ $# -gt 0 ]] && shift
+    if (( all )); then
+        if [[ "$action" != "remove" ]]; then
+            err "--all is only valid with remove"
+            return 2
+        fi
+        if [[ -n "$profile" ]]; then
+            err "--all cannot be combined with --profile"
+            return 2
+        fi
+        models_config_remove_all "$resolved"
+        return $?
+    fi
+
+    if [[ -n "$profile" && "$profile" != "default" ]]; then
+        if ! _profile_variant_valid "$profile"; then
+            err "Invalid profile name '$profile' (use letters, numbers, underscore, or dash)"
+            return 2
+        fi
+        PROFILE_VARIANT="$profile"
+    else
+        PROFILE_VARIANT=""
+    fi
 
     case "$action" in
         interactive|"") models_config_menu "$resolved" ;;
         show) models_config_show "$resolved" ;;
-        set) models_config_set "$resolved" "$@" ;;
-        unset) models_config_unset "$resolved" "$@" ;;
-        get) models_config_get "$resolved" "$@" ;;
+        set) models_config_set "$resolved" "${action_args[@]}" ;;
+        unset) models_config_unset "$resolved" "${action_args[@]}" ;;
+        get) models_config_get "$resolved" "${action_args[@]}" ;;
         edit) models_config_edit "$resolved" ;;
         remove) models_config_remove "$resolved" ;;
         -h|--help) help_models ;;
@@ -323,11 +397,34 @@ models_config_remove() {
     local file
     file="$(profile_path "$resolved")"
     if [[ ! -f "$file" ]]; then
-        info "No profile for ${resolved##*/}"
+        if [[ -n "$PROFILE_VARIANT" ]]; then
+            info "No profile '$PROFILE_VARIANT' for ${resolved##*/}"
+        else
+            info "No profile for ${resolved##*/}"
+        fi
         return 0
     fi
     profile_remove "$resolved"
     info "Removed profile: $file"
+}
+
+models_config_remove_all() {
+    local resolved="$1"
+    local base="${resolved##*/}"
+    base="${base%.gguf}"
+    local -a files=("$LLM_HOME/config/profiles/$base.sh")
+    local variant file removed=0
+    while IFS= read -r variant; do
+        files+=("$LLM_HOME/config/profiles/$base.$variant.sh")
+    done < <(profile_variants "$resolved")
+
+    for file in "${files[@]}"; do
+        [[ -f "$file" ]] || continue
+        rm -f "$file"
+        info "Removed profile: $file"
+        removed=$((removed + 1))
+    done
+    (( removed > 0 )) || info "No profiles for ${resolved##*/}"
 }
 
 models_config_show() {
@@ -337,7 +434,19 @@ models_config_show() {
 
     section "Model config"
     printf '  %-18s %s\n' "Model" "${resolved##*/}"
+    printf '  %-18s %s\n' "Variant" "${PROFILE_VARIANT:-default}"
     printf '  %-18s %s\n' "Profile" "$([[ -f "$file" ]] && echo "$file" || echo "(none)")"
+    local -a variants=()
+    mapfile -t variants < <(profile_variants "$resolved")
+    if (( ${#variants[@]} > 0 )); then
+        local joined="" v
+        [[ -f "$(profile_path "$resolved" "")" ]] && joined="default"
+        for v in "${variants[@]}"; do
+            [[ -n "$joined" ]] && joined+=", "
+            joined+="$v"
+        done
+        printf '  %-18s %s\n' "Available" "$joined"
+    fi
     echo
 
     (
@@ -371,7 +480,7 @@ models_config_menu() {
     require_fzf
     local resolved="$1"
     local file choice value
-    file="$(profile_path "$resolved")"
+    local -a variants=()
 
     # Capture global values once so each menu pass starts from a clean state.
     local -A baseline=()
@@ -380,11 +489,17 @@ models_config_menu() {
         baseline["$key"]="${!key-}"
     done
 
-    section "Per-model config"
-    printf '  %-18s %s\n' "Model" "${resolved##*/}"
-    printf '  %-18s %s\n' "Profile" "$([[ -f "$file" ]] && echo "$file" || echo "(none yet)")"
-
+    local shown_variant="__unset__"
     while true; do
+        if [[ "$shown_variant" != "${PROFILE_VARIANT:-}" ]]; then
+            file="$(profile_path "$resolved")"
+            section "Per-model config"
+            printf '  %-18s %s\n' "Model" "${resolved##*/}"
+            printf '  %-18s %s\n' "Variant" "${PROFILE_VARIANT:-default}"
+            printf '  %-18s %s\n' "Profile" "$([[ -f "$file" ]] && echo "$file" || echo "(none yet)")"
+            shown_variant="${PROFILE_VARIANT:-}"
+        fi
+
         for key in $PROFILE_KEYS; do
             printf -v "$key" '%s' "${baseline[$key]}"
         done
@@ -392,6 +507,7 @@ models_config_menu() {
 
         choice="$(
             printf '%s\n' \
+                "Switch profile (current: ${PROFILE_VARIANT:-default})" \
                 "Context size" \
                 "GPU layers" \
                 "Devices" \
@@ -409,6 +525,30 @@ models_config_menu() {
         )"
 
         case "$choice" in
+            "Switch profile"*)
+                local picked
+                mapfile -t variants < <(profile_variants "$resolved")
+                local -a options=("default")
+                local v
+                for v in "${variants[@]}"; do
+                    options+=("$v")
+                done
+                options+=("+ new profile")
+                picked="$(printf '%s\n' "${options[@]}" |
+                    fzf --height 40% --reverse --border --prompt="Profile> " || true)"
+                [[ -n "$picked" ]] || continue
+                if [[ "$picked" == "+ new profile" ]]; then
+                    picked="$(prompt_value "New profile name" "")"
+                    [[ -n "$picked" ]] || continue
+                fi
+                if [[ "$picked" == "default" ]]; then
+                    PROFILE_VARIANT=""
+                elif _profile_variant_valid "$picked"; then
+                    PROFILE_VARIANT="$picked"
+                else
+                    err "Invalid profile name '$picked'"
+                fi
+                ;;
             "Context size")
                 value="$(prompt_value "Context size" "${CONTEXT_SIZE:-16384}")"
                 [[ -n "$value" ]] || continue
@@ -638,7 +778,7 @@ ${BOLD}llm models${NC} <subcommand>
 
   llm models list                  List local .gguf models
   llm models default               Choose the default model
-  llm models info <name>           Show size, path, profile, and settings
+  llm models info <name>[@<v>]     Show size, path, profiles, and settings
   llm models add <path> [--link]   Add a .gguf (copy, or symlink with --link)
   llm models remove <name>         Delete a model
   llm models download <url>        Download a .gguf file
@@ -654,10 +794,18 @@ ${BOLD}Per-model config${NC}
   llm models config <model> unset K
   llm models config <model> get K
   llm models config <model> edit   Open the profile in \$EDITOR
-  llm models config <model> remove Delete the profile
+  llm models config <model> remove Delete the active profile
+  llm models config <model> --all remove
+                                   Delete the default and every named profile
 
-${DIM}Profiles live in config/profiles/<model>.sh and override the global config
-for that model in both 'llm launch' and 'llm serve' (including router mode).${NC}
+  --profile NAME                   Target a named profile (default: <model>.sh)
+  <model>@<variant>                Same as --profile <variant>
+                                   set/edit create the file on first use.
+
+${DIM}Default profiles live in config/profiles/<model>.sh. Named profiles live in
+config/profiles/<model>.<variant>.sh and are selected with --profile or
+<model>@<variant>. Profiles override the global config for that model in both
+'llm launch' and 'llm serve' (including router mode).${NC}
 
 ${DIM}Models directory: ${MODEL_DIR:-unset}${NC}
 ${DIM}Aliases are used by llama-server, 'llm opencode config', and 'llm pi config'.${NC}

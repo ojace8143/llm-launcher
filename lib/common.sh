@@ -29,11 +29,15 @@ PROFILE_TOOLS="read_file,file_glob_search,grep_search,get_info,write_file,edit_f
 ALL_TOOLS="read_file,file_glob_search,grep_search,get_info,write_file,edit_file,exec_shell_command"
 
 # Keys allowed in a per-model profile (config/profiles/<model>.sh).
-PROFILE_KEYS="CONTEXT_SIZE NGL THREADS THREADS_BATCH FLASH_ATTN PARALLEL TEMP TOP_P EXTRA_ARGS DEVICE SPLIT_MODE TENSOR_SPLIT MAIN_GPU FIT"
+PROFILE_KEYS="CONTEXT_SIZE NGL THREADS THREADS_BATCH FLASH_ATTN PARALLEL TEMP TOP_P EXTRA_ARGS DEVICE SPLIT_MODE TENSOR_SPLIT MAIN_GPU FIT LLAMA_HOME LLAMA_BIN LLAMA_SERVER_BIN"
 
 # Runtime flags given on the command line. These are re-applied after a profile
 # is loaded so CLI options beat both global config and per-model profiles.
 declare -A CLI_OVERRIDES=()
+
+# Selected named profile for the current command. Empty means the default
+# <model>.sh profile. LLM_PROFILE supplies a fallback when no CLI option does.
+PROFILE_VARIANT="${PROFILE_VARIANT:-}"
 
 apply_cli_overrides() {
     local key
@@ -233,16 +237,143 @@ resolve_model() {
     return 1
 }
 
-# Per-model profile: config/profiles/<model-without-.gguf>.sh
+# True when NAME is a valid named-profile variant.
+_profile_variant_valid() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]
+}
+
+# Per-model profile path. The default profile is
+# config/profiles/<model-without-.gguf>.sh; a named profile is
+# config/profiles/<model-without-.gguf>.<variant>.sh.
+# Usage: profile_path <model> [variant]
 profile_path() {
-    local base="${1##*/}"
+    local model="$1"
+    local variant="${2-${PROFILE_VARIANT:-}}"
+    local base="${model##*/}"
     base="${base%.gguf}"
-    printf '%s/config/profiles/%s.sh\n' "$LLM_HOME" "$base"
+    if [[ -n "$variant" && "$variant" != "default" ]]; then
+        printf '%s/config/profiles/%s.%s.sh\n' "$LLM_HOME" "$base" "$variant"
+    else
+        printf '%s/config/profiles/%s.sh\n' "$LLM_HOME" "$base"
+    fi
+}
+
+# List the named profiles installed for a model, one variant per line.
+profile_variants() {
+    local model="$1"
+    local base="${model##*/}"
+    base="${base%.gguf}"
+    local dir="$LLM_HOME/config/profiles"
+    local -a files=()
+    shopt -s nullglob
+    files=("$dir/$base".*.sh)
+    shopt -u nullglob
+
+    local file variant
+    for file in "${files[@]}"; do
+        variant="${file##*/}"
+        variant="${variant#"$base".}"
+        variant="${variant%.sh}"
+        _profile_variant_valid "$variant" || continue
+        printf '%s\n' "$variant"
+    done
+}
+
+# Print the profile variants available for a model, as an error hint.
+_profile_variant_hint() {
+    local model="$1"
+    shift
+    local id variant
+    id="$(alias_for_model "$model")"
+    if (( $# == 0 )); then
+        err "No named profiles installed for ${model##*/}"
+        return 0
+    fi
+    err "Available profiles for $id:"
+    for variant in "$@"; do
+        err "  $variant"
+    done
+}
+
+# Validate a requested variant for a model and print the resolved variant name.
+# Prints an empty line for the default profile. Returns 1 with an explanation
+# when the request is invalid or a model with variants has no default profile.
+select_profile_variant() {
+    local model="$1"
+    local requested="${2:-}"
+    local default_profile
+    default_profile="$(profile_path "$model" "")"
+
+    local -a variants=()
+    mapfile -t variants < <(profile_variants "$model")
+
+    [[ "$requested" == "default" ]] && requested=""
+
+    if [[ -n "$requested" ]]; then
+        if ! _profile_variant_valid "$requested"; then
+            err "Invalid profile name '$requested' (use letters, numbers, underscore, or dash)"
+            return 1
+        fi
+        if [[ ! -f "$(profile_path "$model" "$requested")" ]]; then
+            err "No profile '$requested' for ${model##*/}"
+            _profile_variant_hint "$model" "${variants[@]}"
+            return 1
+        fi
+        printf '%s\n' "$requested"
+        return 0
+    fi
+
+    if [[ -f "$default_profile" ]]; then
+        printf '\n'
+        return 0
+    fi
+    if (( ${#variants[@]} > 0 )); then
+        local id
+        id="$(alias_for_model "$model")"
+        err "${model##*/} has no default profile."
+        err "Pick one with --profile <name> or $id@<name>:"
+        _profile_variant_hint "$model" "${variants[@]}"
+        return 1
+    fi
+    printf '\n'
+    return 0
+}
+
+# Split "model@variant" into a model query and a variant name. Absolute paths
+# are left alone. Prints "query<TAB>variant".
+split_model_variant() {
+    local query="${1:-}"
+    local name="$query" variant=""
+    if [[ "$query" != /* && "$query" == *@* ]]; then
+        name="${query%@*}"
+        variant="${query##*@}"
+    fi
+    printf '%s\t%s\n' "$name" "$variant"
+}
+
+# Combine a model query, an explicit --profile value, and LLM_PROFILE into the
+# query and variant a command should use. Prints "query<TAB>variant". Errors
+# when --profile and the @variant suffix disagree.
+resolve_profile_selection() {
+    local query="$1" explicit="${2:-}"
+    local name variant requested
+    IFS=$'\t' read -r name variant <<<"$(split_model_variant "$query")"
+
+    if [[ -n "$explicit" && -n "$variant" && "$explicit" != "$variant" ]]; then
+        err "Conflicting profiles: --profile $explicit and @$variant"
+        return 1
+    fi
+
+    requested="${explicit:-$variant}"
+    [[ -n "$requested" ]] || requested="${LLM_PROFILE:-}"
+    printf '%s\t%s\n' "$name" "$requested"
 }
 
 load_profile() {
+    local model="$1"
+    local variant="${2-${PROFILE_VARIANT:-}}"
     local profile
-    profile="$(profile_path "$1")"
+    profile="$(profile_path "$model" "$variant")"
     if [[ -f "$profile" ]]; then
         # shellcheck source=/dev/null
         source "$profile"
@@ -262,7 +393,11 @@ profile_init() {
 
     mkdir -p "$(dirname "$file")"
     {
-        printf '# Per-model settings for %s\n' "${model##*/}"
+        if [[ -n "${PROFILE_VARIANT:-}" ]]; then
+            printf '# Named profile %s for %s\n' "$PROFILE_VARIANT" "${model##*/}"
+        else
+            printf '# Per-model settings for %s\n' "${model##*/}"
+        fi
         printf '# Created by llm models config. Overrides config.local.sh for this model.\n'
         printf '# Keys: %s\n\n' "$PROFILE_KEYS"
     } >"$file"
@@ -315,6 +450,25 @@ profile_remove() {
     rm -f "$file"
 }
 
+# Print the installed model stem matching a profile base name. A base may be
+# "<stem>" or "<stem>.<variant>"; the longest installed stem wins so dotted
+# model names stay unambiguous.
+model_for_profile_base() {
+    local base="$1"
+    local -a names=()
+    mapfile -t names < <(list_models)
+    local best="" name stem
+    for name in "${names[@]}"; do
+        stem="${name%.gguf}"
+        if [[ "$base" == "$stem" || "$base" == "$stem".* ]]; then
+            if (( ${#stem} > ${#best} )); then
+                best="$stem"
+            fi
+        fi
+    done
+    [[ -n "$best" ]] && printf '%s\n' "$best"
+}
+
 # Validate every per-model profile. Returns 1 when any profile is invalid.
 validate_all_profiles() {
     local failures=0
@@ -323,18 +477,23 @@ validate_all_profiles() {
     files=("$LLM_HOME"/config/profiles/*.sh)
     shopt -u nullglob
 
-    local file base model
+    local file base model stem variant
     for file in "${files[@]}"; do
         base="${file##*/}"
         base="${base%.sh}"
         [[ "$base" == "example" ]] && continue
 
-        model="${MODEL_DIR:-}/$base.gguf"
-        if [[ ! -f "$model" ]]; then
+        stem="$(model_for_profile_base "$base")"
+        if [[ -z "$stem" ]]; then
             warn "Profile has no matching model: ${file##*/}"
             continue
         fi
-        if ! ( load_profile "$model"; validate_gpu_config ); then
+        model="${MODEL_DIR:-}/$stem.gguf"
+        variant=""
+        if [[ "$base" != "$stem" ]]; then
+            variant="${base#"$stem".}"
+        fi
+        if ! ( PROFILE_VARIANT="$variant"; load_profile "$model"; validate_gpu_config ); then
             failures=$((failures + 1))
         fi
     done
@@ -511,32 +670,129 @@ validate_aliases() {
 }
 
 # Read the context size for a model, honoring its profile.
+# Usage: context_for_model <model> [variant]
 context_for_model() {
     local model="$1"
+    local variant="${2-${PROFILE_VARIANT:-}}"
     (
+        PROFILE_VARIANT="$variant"
         load_profile "$model"
         printf '%s' "${CONTEXT_SIZE:-}"
     )
 }
 
-# Build a router preset exposing every installed model. Alias entries become
-# preset section names; unaliased models use their sanitized filename.
-write_router_preset() {
-    local path="$1"
-    local -a models=()
-    mapfile -t models < <(list_models)
-    if (( ${#models[@]} == 0 )); then
-        err "No .gguf models found in ${MODEL_DIR:-models}"
-        return 1
-    fi
+# Print one row per model profile:
+#   id<TAB>display<TAB>context<TAB>model-path<TAB>variant
+# The default profile uses the plain alias. A model with named profiles yields
+# one row per variant; when the model also has a default profile, that row
+# comes first. A model with no profile at all yields one plain row.
+list_model_entries() {
+    local query="${1:-}"
+    local query_variant=""
+    local -a files=()
+    local model_dir="${MODEL_DIR:-}"
 
-    local model_dir="$MODEL_DIR"
-    if [[ "$model_dir" != /* ]]; then
-        model_dir="$(cd "$model_dir" 2>/dev/null && pwd)" || {
-            err "Unable to resolve model directory: $MODEL_DIR"
+    if [[ -n "$query" ]]; then
+        IFS=$'\t' read -r query query_variant <<<"$(split_model_variant "$query")"
+        local resolved
+        resolved="$(resolve_model_or_alias "$query")" || return 1
+        [[ -n "$resolved" ]] || return 1
+        resolved="$(absolute_model_path "$resolved")" || return 1
+        [[ -f "$resolved" ]] || {
+            err "Model not found: $resolved"
             return 1
         }
+        files=("$resolved")
+    else
+        local -a names=()
+        mapfile -t names < <(list_models)
+        if (( ${#names[@]} == 0 )); then
+            err "No .gguf models found in ${MODEL_DIR:-models}"
+            return 1
+        fi
+        if [[ "$model_dir" != /* ]]; then
+            model_dir="$(cd "$model_dir" 2>/dev/null && pwd)" || {
+                err "Unable to resolve model directory: $MODEL_DIR"
+                return 1
+            }
+        fi
+        local name
+        for name in "${names[@]}"; do
+            files+=("$model_dir/$name")
+        done
     fi
+
+    local -A seen=()
+    local file base_id id stem variant context display
+    local -a variants=()
+    for file in "${files[@]}"; do
+        base_id="$(alias_for_model "$file")"
+        stem="${file##*/}"
+        stem="${stem%.gguf}"
+
+        mapfile -t variants < <(profile_variants "$file")
+
+        # An explicit model@variant selection narrows the output to that one
+        # profile instead of expanding every variant.
+        if [[ -n "$query_variant" ]]; then
+            if ! _profile_variant_valid "$query_variant" ||
+                [[ ! -f "$(profile_path "$file" "$query_variant")" ]]; then
+                err "No profile '$query_variant' for ${file##*/}"
+                _profile_variant_hint "$file" "${variants[@]}"
+                return 1
+            fi
+            id="$base_id.$query_variant"
+            if [[ -n "${seen[$id]:-}" ]]; then
+                err "Duplicate model ID '$id' for $file and ${seen[$id]}"
+                return 1
+            fi
+            seen[$id]="$file"
+            context="$(context_for_model "$file" "$query_variant")"
+            [[ "$context" =~ ^[0-9]+$ ]] || context=""
+            printf '%s\t%s\t%s\t%s\t%s\n' \
+                "$id" "$id ($stem)" "$context" "$file" "$query_variant"
+            continue
+        fi
+
+        if [[ -f "$(profile_path "$file" "")" || ${#variants[@]} -eq 0 ]]; then
+            id="$base_id"
+            if [[ "$id" == "$stem" ]]; then
+                display="$stem"
+            else
+                display="$id ($stem)"
+            fi
+            if [[ -n "${seen[$id]:-}" ]]; then
+                err "Duplicate model ID '$id' for $file and ${seen[$id]}"
+                return 1
+            fi
+            seen[$id]="$file"
+            context="$(context_for_model "$file" "")"
+            [[ "$context" =~ ^[0-9]+$ ]] || context=""
+            printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$display" "$context" "$file" ""
+        fi
+
+        for variant in "${variants[@]}"; do
+            id="$base_id.$variant"
+            if [[ -n "${seen[$id]:-}" ]]; then
+                err "Duplicate model ID '$id' for $file and ${seen[$id]}"
+                return 1
+            fi
+            seen[$id]="$file"
+            context="$(context_for_model "$file" "$variant")"
+            [[ "$context" =~ ^[0-9]+$ ]] || context=""
+            printf '%s\t%s\t%s\t%s\t%s\n' \
+                "$id" "$id ($stem)" "$context" "$file" "$variant"
+        done
+    done
+}
+
+# Build a router preset exposing every installed model profile. Alias entries
+# become preset section names; named profiles add a .<variant> suffix.
+write_router_preset() {
+    local path="$1"
+
+    local entries
+    entries="$(list_model_entries)" || return 1
 
     local tmp
     tmp="$(mktemp "${path}.XXXXXX")" || {
@@ -544,31 +800,23 @@ write_router_preset() {
         return 1
     }
 
-    local -A seen=()
-    local base resolved id body profile
+    local id display context resolved variant body profile
     {
         printf '# Generated by llm-launcher. Do not edit.\n'
         printf 'version = 1\n\n'
-        for base in "${models[@]}"; do
-            resolved="$model_dir/$base"
-            id="$(alias_for_model "$resolved")"
-            if [[ -n "${seen[$id]:-}" ]]; then
-                err "Duplicate model ID '$id' for $base and ${seen[$id]}"
-                rm -f "$tmp"
-                return 1
-            fi
-            seen[$id]="$base"
-
-            profile="$(profile_path "$base")"
+        while IFS=$'\t' read -r id display context resolved variant; do
+            [[ -n "$id" ]] || continue
+            profile="$(profile_path "$resolved" "$variant")"
             # Each section is self-contained so a profile override cannot
             # inherit an incompatible global split setting.
             if ! body="$(
+                PROFILE_VARIANT="$variant"
                 load_profile "$resolved"
                 apply_cli_overrides
                 validate_gpu_config || exit 1
                 preset_runtime_lines || exit 1
             )"; then
-                err "Invalid runtime settings for $base"
+                err "Invalid runtime settings for $id"
                 [[ -f "$profile" ]] && err "Check profile: $profile"
                 rm -f "$tmp"
                 return 1
@@ -580,7 +828,7 @@ write_router_preset() {
                 printf '%s\n' "$body"
             fi
             printf '\n'
-        done
+        done <<<"$entries"
     } >"$tmp" || {
         rm -f "$tmp"
         return 1
@@ -957,16 +1205,25 @@ build_server_args() {
 # ---------------------------------------------------------------------------
 
 # Build the full llama-cli argv for a model.
-# prepare_launch <args-var> <resolved-model-var> <model-query>
+# prepare_launch <args-var> <resolved-model-var> <model-query> [profile]
 prepare_launch() {
     local args_var="$1"
     local model_var="$2"
     local query="$3"
+    local explicit="${4:-}"
     local -n _args="$args_var"
     local -n _resolved="$model_var"
 
+    local name variant selection
+    selection="$(resolve_profile_selection "$query" "$explicit")" || return 1
+    IFS=$'\t' read -r name variant <<<"$selection"
+    [[ -n "$name" ]] || {
+        err "No model selected."
+        return 1
+    }
+
     local resolved
-    resolved="$(resolve_model_or_alias "$query")" || return 1
+    resolved="$(resolve_model_or_alias "$name")" || return 1
     [[ -n "$resolved" ]] || return 1
 
     if [[ "$resolved" != /* ]]; then
@@ -978,6 +1235,7 @@ prepare_launch() {
         return 1
     }
 
+    PROFILE_VARIANT="$(select_profile_variant "$resolved" "$variant")" || return 1
     load_profile "$resolved"
     apply_cli_overrides
     validate_gpu_config || return 1

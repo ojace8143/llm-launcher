@@ -96,8 +96,10 @@ wait_for_server() {
 
 write_server_meta() {
     local mode="$1" port="$2" model="$3" url="$4" logfile="$5" rawlog="$6"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$mode" "$port" "$model" "$url" "$logfile" "$rawlog" >"$(server_meta_file)"
+    local profile="${7:-}"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$mode" "$port" "$model" "$url" "$logfile" "$rawlog" "$profile" \
+        >"$(server_meta_file)"
 }
 
 read_server_meta() {
@@ -107,10 +109,12 @@ read_server_meta() {
     META_URL=""
     META_LOG=""
     META_LOG_RAW=""
+    META_PROFILE=""
     local metafile
     metafile="$(server_meta_file)"
     [[ -f "$metafile" ]] || return 1
-    IFS=$'\t' read -r META_MODE META_PORT META_MODEL META_URL META_LOG META_LOG_RAW <"$metafile" || true
+    IFS=$'\t' read -r META_MODE META_PORT META_MODEL META_URL META_LOG META_LOG_RAW \
+        META_PROFILE <"$metafile" || true
     if [[ -z "${META_LOG_RAW:-}" && -n "${META_LOG:-}" ]]; then
         META_LOG_RAW="${META_LOG%.log}.raw.log"
     fi
@@ -147,6 +151,7 @@ cmd_serve_run() {
     local tools_override="" agent_mode="" key_override="" host_override=""
     local port_override="" workspace="${AGENT_WORKSPACE:-$PWD}"
     local sandbox="" mcp_override="" alias_override=""
+    local profile_override=""
     local models_max="${SERVER_MODELS_MAX:-1}"
     local memory_margin="${SERVER_MEMORY_MARGIN:-0}"
 
@@ -176,6 +181,11 @@ cmd_serve_run() {
             --alias)
                 [[ $# -ge 2 ]] || { err "--alias requires a value"; return 2; }
                 alias_override="$2"; shift ;;
+            --profile)
+                [[ $# -ge 2 ]] || { err "--profile requires a value"; return 2; }
+                profile_override="$2"; shift ;;
+            --profile=*)
+                profile_override="${1#*=}" ;;
             --models-max)
                 [[ $# -ge 2 ]] || { err "$1 requires a value"; return 2; }
                 models_max="$2"; shift ;;
@@ -246,6 +256,10 @@ cmd_serve_run() {
             err "--alias only applies to single-model mode; use 'llm models alias' for router mode"
             return 2
         fi
+        if [[ -n "$profile_override" ]]; then
+            err "--profile only applies to single-model mode; router mode exposes every profile"
+            return 2
+        fi
     else
         [[ -n "$model_query" ]] || model_query="${DEFAULT_MODEL:-}"
         if [[ -z "$model_query" ]]; then
@@ -256,8 +270,16 @@ cmd_serve_run() {
 
     local resolved="" model_id="" model_desc=""
     if (( ! router )); then
-        resolved="$(resolve_model_or_alias "$model_query")" || {
-            err "Model not found: $model_query"
+        local query variant selection
+        selection="$(resolve_profile_selection "$model_query" "$profile_override")" || return 1
+        IFS=$'\t' read -r query variant <<<"$selection"
+        if [[ -z "$query" ]]; then
+            err "No model selected. Set DEFAULT_MODEL or pass --model."
+            return 1
+        fi
+
+        resolved="$(resolve_model_or_alias "$query")" || {
+            err "Model not found: $query"
             return 1
         }
         [[ -n "$resolved" ]] || return 1
@@ -265,6 +287,8 @@ cmd_serve_run() {
             err "Unable to resolve model path: $resolved"
             return 1
         }
+
+        PROFILE_VARIANT="$(select_profile_variant "$resolved" "$variant")" || return 1
         load_profile "$resolved"
         apply_cli_overrides
         validate_gpu_config || return 1
@@ -273,6 +297,11 @@ cmd_serve_run() {
         if [[ -n "$alias_override" ]] && ! _alias_valid "$alias_override"; then
             err "Invalid alias '$alias_override' (use letters, numbers, dot, underscore, or dash)"
             return 2
+        fi
+        # An explicit --alias is used verbatim; otherwise the variant becomes
+        # part of the model ID (bonsai -> bonsai.92k).
+        if [[ -z "$alias_override" && -n "$PROFILE_VARIANT" ]]; then
+            model_id="$model_id.$PROFILE_VARIANT"
         fi
         model_desc="$model_id ($resolved)"
     else
@@ -409,6 +438,7 @@ cmd_serve_run() {
     else
         info "Model: $resolved"
         info "Alias: $model_id"
+        [[ -n "${PROFILE_VARIANT:-}" ]] && info "Profile: $PROFILE_VARIANT"
     fi
     info "URL:   $url"
     if [[ "${SERVER_AGENT:-false}" == "true" ]]; then
@@ -471,7 +501,8 @@ cmd_serve_run() {
         local pid=$!
         printf '%s\n' "$pid" >"$pidfile"
         write_server_meta "$([[ $router -eq 1 ]] && echo router || echo single)" \
-            "$SERVER_PORT" "$model_desc" "$url" "$logfile" "$rawlog"
+            "$SERVER_PORT" "$model_desc" "$url" "$logfile" "$rawlog" \
+            "${PROFILE_VARIANT:-}"
         info "Started in background (PID $pid)"
 
         if wait_for_server "$url" "$pid"; then
@@ -494,7 +525,8 @@ cmd_serve_run() {
     local fg_pid=$!
     printf '%s\n' "$fg_pid" >"$pidfile"
     write_server_meta "$([[ $router -eq 1 ]] && echo router || echo single)" \
-        "$SERVER_PORT" "$model_desc" "$url" "$logfile" "$rawlog"
+        "$SERVER_PORT" "$model_desc" "$url" "$logfile" "$rawlog" \
+        "${PROFILE_VARIANT:-}"
 
     foreground_cleanup() {
         trap - INT TERM EXIT
@@ -572,6 +604,7 @@ cmd_serve_status() {
         info "Running (PID $pid)"
         [[ -n "${META_MODE:-}" ]] && info "Mode: ${META_MODE}"
         [[ -n "${META_MODEL:-}" ]] && info "Model: ${META_MODEL}"
+        [[ -n "${META_PROFILE:-}" ]] && info "Profile: ${META_PROFILE}"
         info "URL: ${META_URL:-$(server_url)}"
         if have_cmd curl && curl -fsS --max-time 2 "${META_URL:-$(server_url)}/health" >/dev/null 2>&1; then
             info "Health: ok"
@@ -601,13 +634,16 @@ cmd_serve_status() {
 }
 
 cmd_serve_logs() {
-    local follow=0 raw=0
+    local follow=0 raw=0 color="auto"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -f|--follow) follow=1 ;;
             --raw) raw=1 ;;
+            --color) color="always" ;;
+            --color=*) color="${1#*=}" ;;
+            --no-color) color="never" ;;
             -h|--help)
-                printf 'Usage: llm serve logs [-f|--follow] [--raw]\n'
+                printf 'Usage: llm serve logs [-f|--follow] [--raw] [--color=auto|always|never]\n'
                 return 0
                 ;;
             *)
@@ -617,6 +653,15 @@ cmd_serve_logs() {
         esac
         shift
     done
+
+    case "$color" in
+        auto|always|never) ;;
+        *)
+            err "Invalid --color value: $color (use auto, always, or never)"
+            return 2
+            ;;
+    esac
+
     local logfile
     if (( raw )); then
         logfile="$(server_raw_log_file)"
@@ -624,12 +669,28 @@ cmd_serve_logs() {
         logfile="$(server_log_file)"
     fi
     [[ -f "$logfile" ]] || die "No log file at $logfile"
+
+    local -a tail_args=()
     if (( follow )); then
         # -F reopens the file after rotation instead of following the old inode.
-        tail -F "$logfile"
+        tail_args=(-F "$logfile")
     else
-        tail -n 200 "$logfile"
+        tail_args=(-n 200 "$logfile")
     fi
+
+    # The raw stream is a true pass-through; color applies to the clean log.
+    if (( raw )); then
+        tail "${tail_args[@]}"
+        return $?
+    fi
+
+    local rc=0
+    tail "${tail_args[@]}" | log_display_stream "$color" || rc=$?
+    # 130 is SIGINT and 141 is SIGPIPE when the reader goes away.
+    if (( rc == 130 || rc == 141 )); then
+        rc=0
+    fi
+    return "$rc"
 }
 
 help_serve() {
@@ -642,18 +703,25 @@ options.
 ${BOLD}Lifecycle${NC}
   llm serve                     Run the default model in the foreground
   llm serve <model>             Run one model in the foreground
-  llm serve --all               Expose every installed model (router mode)
+  llm serve <model>@<variant>   Run one named profile, e.g. bonsai@92k
+  llm serve <model> --profile V Run a named profile
+  llm serve --all               Expose every installed model profile (router)
   llm serve --background        Run in the background
   llm serve status              Show PID, mode, and health
   llm serve stop                Stop the background server
   llm serve logs [-f]           Show the clean server log
   llm serve logs --raw          Show the raw llama.cpp log
+  llm serve logs --color=always Force color (auto by default)
+  llm serve logs --no-color     Disable color
   llm serve restart             Restart with the same arguments
 
 Logs rotate at 50 MiB and keep three older copies (server.log.1 .. .3).
+Color is applied when the log is displayed, so 'llm serve logs' matches the
+live view no matter how the server was started.
 
 ${BOLD}Options${NC}
   --model NAME                  Model to serve (default: DEFAULT_MODEL)
+  --profile NAME                Named profile for single-model mode
   --all, --router               Router mode: load models on demand
   --alias NAME                  API model ID for single-model mode
   --models-max N                Max router models loaded at once (default: 1)

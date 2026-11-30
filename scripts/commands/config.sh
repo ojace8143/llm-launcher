@@ -135,13 +135,18 @@ config_show() {
     config_row "Max output" "${PI_MAX_OUTPUT:-8192}"
 
     section "Per-model"
-    local profile_count=0 m profile
+    local profile_count=0 m profile base v
     while IFS= read -r m; do
-        profile="$(profile_path "$m")"
+        base="${m%.gguf}"
+        profile="$(profile_path "$m" "")"
         if [[ -f "$profile" ]]; then
-            config_row "${m%.gguf}" "$profile"
+            config_row "$base" "$profile"
             profile_count=$((profile_count + 1))
         fi
+        while IFS= read -r v; do
+            config_row "$base.$v" "$(profile_path "$m" "$v")"
+            profile_count=$((profile_count + 1))
+        done < <(profile_variants "$m")
     done < <(list_models)
     if (( profile_count == 0 )); then
         config_row "Profiles" "(none; use llm models config)"

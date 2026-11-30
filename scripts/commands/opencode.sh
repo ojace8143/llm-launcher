@@ -522,67 +522,20 @@ opencode_render_config() {
     local provider="$1" provider_name="$2" base_url="$3"
     local model_query="$4" max_output="$5"
 
-    local -a files=()
-    if [[ -n "$model_query" ]]; then
-        local resolved
-        resolved="$(resolve_model_or_alias "$model_query")" || {
-            err "Model not found: $model_query"
-            return 1
-        }
-        [[ -n "$resolved" ]] || return 1
-        resolved="$(absolute_model_path "$resolved")" || {
-            err "Unable to resolve model path: $resolved"
-            return 1
-        }
-        [[ -f "$resolved" ]] || {
-            err "Model not found: $resolved"
-            return 1
-        }
-        files=("$resolved")
-    else
-        local -a names=()
-        mapfile -t names < <(list_models)
-        if (( ${#names[@]} == 0 )); then
-            err "No .gguf models found in ${MODEL_DIR:-models}"
-            return 1
-        fi
-        local model_dir="$MODEL_DIR"
-        if [[ "$model_dir" != /* ]]; then
-            model_dir="$(cd "$model_dir" 2>/dev/null && pwd)" || {
-                err "Unable to resolve model directory: $MODEL_DIR"
-                return 1
-            }
-        fi
-        local name
-        for name in "${names[@]}"; do
-            files+=("$model_dir/$name")
-        done
-    fi
+    local entries
+    entries="$(list_model_entries "$model_query")" || return 1
+    [[ -n "$entries" ]] || {
+        err "No models found for ${model_query:-${MODEL_DIR:-models}}"
+        return 1
+    }
 
     local -a ids=() contexts=() displays=()
-    local -A seen=()
-    local file id stem context
-    for file in "${files[@]}"; do
-        id="$(alias_for_model "$file")"
-        if [[ -n "${seen[$id]:-}" ]]; then
-            err "Duplicate model ID '$id' for $file and ${seen[$id]}"
-            return 1
-        fi
-        seen[$id]="$file"
-
-        stem="${file##*/}"
-        stem="${stem%.gguf}"
-        if [[ "$id" == "$stem" ]]; then
-            displays+=("$stem")
-        else
-            displays+=("$id ($stem)")
-        fi
+    local id display context
+    while IFS=$'\t' read -r id display context _; do
         ids+=("$id")
-
-        context="$(context_for_model "$file")"
-        [[ "$context" =~ ^[0-9]+$ ]] || context=""
+        displays+=("$display")
         contexts+=("$context")
-    done
+    done <<<"$entries"
 
     printf '{\n'
     printf '  "$schema": "https://opencode.ai/config.json",\n'
@@ -611,10 +564,15 @@ opencode_render_config() {
         if [[ -n "${contexts[$i]}" ]]; then
             local output_limit="$max_output"
             local context_limit="${contexts[$i]}"
-            local quarter=$(( context_limit / 4 ))
-            (( quarter < 512 )) && quarter=512
-            if (( output_limit > quarter )); then
-                output_limit="$quarter"
+            local context_cap=$(( context_limit / 4 ))
+            # Match the pi generator: small windows get half the context so a
+            # 16K model still has room for a useful answer.
+            if (( context_limit <= 32768 )); then
+                context_cap=$(( context_limit / 2 ))
+            fi
+            (( context_cap < 512 )) && context_cap=512
+            if (( output_limit > context_cap )); then
+                output_limit="$context_cap"
             fi
             printf '          "limit": { "context": %s, "output": %s },\n' \
                 "$context_limit" "$output_limit"
@@ -637,6 +595,7 @@ Generate an OpenCode provider configuration for the local llama-server.
 
   llm opencode config                 Print a provider snippet for all models
   llm opencode config --model NAME    Generate a snippet for one model
+  llm opencode config --model N@V     Limit to one named profile
   llm opencode config --write         Write to a new global OpenCode config
   llm opencode config --merge         Merge into an existing OpenCode config
   llm opencode config --output PATH   Write or merge at PATH

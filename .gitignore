@@ -18,6 +18,9 @@ models/*.gguf
 llama.cpp/
 llama.cpp/build/
 
+# pi
+.pi/*
+
 # General build artifacts
 *.o
 *.a

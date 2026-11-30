@@ -244,6 +244,63 @@ log_color_for_kind() {
     esac
 }
 
+# Print one clean log line, stripping any ANSI escapes already baked into the
+# file. When COLOR_ON is 0 the line is printed plain.
+log_colorize_line() {
+    local line="${1-}" color_on="${2:-0}" tag="" rest="" color=""
+    local ansi_re
+    ansi_re=$'\033\[[0-9;]*[A-Za-z]'
+
+    # Older logs stored colors in the file itself. Normalize those lines so
+    # display-time coloring is consistent.
+    while [[ "$line" =~ $ansi_re ]]; do
+        line="${line/"${BASH_REMATCH[0]}"/}"
+    done
+
+    if (( ! color_on )); then
+        printf '%s\n' "$line"
+        return 0
+    fi
+
+    if [[ ! "$line" =~ ^(\[[A-Za-z]+\])[[:space:]](.*)$ ]]; then
+        printf '%s\n' "$line"
+        return 0
+    fi
+    tag="${BASH_REMATCH[1]}"
+    rest="${BASH_REMATCH[2]}"
+
+    case "$tag" in
+        "[INFO]") color=$'\033[0;32m' ;;
+        "[WARN]") color=$'\033[1;33m' ;;
+        "[ERR]")  color=$'\033[0;31m' ;;
+        "[DBG]")  color=$'\033[2m' ;;
+        "[pp]")   color=$'\033[0;34m' ;;
+        "[gen]")  color=$'\033[0;36m' ;;
+        "[mtp]")  color=$'\033[0;35m' ;;
+        "[done]") color=$'\033[2m' ;;
+        *) printf '%s\n' "$line"; return 0 ;;
+    esac
+
+    # Use literal codes here so --color=always works even when the launcher
+    # itself is not attached to a terminal.
+    printf '%s%s%s %s\n' "$color" "$tag" $'\033[0m' "$rest"
+}
+
+# Colorize a clean log stream on stdin. MODE is auto, always, or never.
+# Lines are handled one at a time so following a file stays live.
+log_display_stream() {
+    local mode="${1:-auto}" line="" color_on=0
+    case "$mode" in
+        always) color_on=1 ;;
+        never)  color_on=0 ;;
+        *)      [[ -t 1 ]] && color_on=1 ;;
+    esac
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        log_colorize_line "$line" "$color_on"
+    done
+    return 0
+}
+
 # Compute ETA in seconds from cumulative processed tokens, progress (0..1), and tokens-per-second speed.
 # Usage: _log_eta "$toks" "$prog" "$tps"
 # Output: "26.0s" (seconds, one decimal) or "--" (if rate is zero).
@@ -345,6 +402,10 @@ log_tee_stream() {
 
 # Read llama.cpp output on stdin, append clean text to CLEANFILE, and print
 # either the clean view or the raw line to stdout.
+#
+# The file always receives plain text. Color is applied when the log is
+# displayed, so `llm serve logs` works the same whether the server was started
+# from a terminal, in the background, or by a non-interactive process.
 log_filter_stream() {
     local cleanfile="${1-}" mode="${2:-clean}" line=""
     local max="${3:-$LLM_LOG_MAX_BYTES}" keep="${4:-$LLM_LOG_KEEP}"
@@ -358,13 +419,7 @@ log_filter_stream() {
         log_render_line "$line"
         (( LOG_KEEP )) || continue
         if [[ -n "${LOG_TAG:-}" ]]; then
-            local color=""
-            case "$LOG_KIND" in
-                info) color="$GREEN" ;; warn) color="$YELLOW" ;; err) color="$RED" ;;
-                dbg) color="$DIM" ;; pp) color="$BLUE" ;; gen) color="$CYAN" ;;
-                mtp) color="$MAGENTA" ;; done) color="$DIM" ;;
-            esac
-            printf '%s%s%s %s\n' "$color" "$LOG_TAG" "$NC" "$LOG_TEXT" >>"$cleanfile" || true
+            printf '%s %s\n' "$LOG_TAG" "$LOG_TEXT" >>"$cleanfile" || true
         else
             printf '%s\n' "$LOG_TEXT" >>"$cleanfile" || true
         fi

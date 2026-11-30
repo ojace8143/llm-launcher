@@ -52,6 +52,8 @@ ${CYAN}::${NC} ${BOLD}Models${NC}
   llm models alias <a> <m>    Set a readable model alias
   llm models aliases          List model aliases
   llm models config <model>   Per-model context, GPU, and split settings
+  llm models config <model> --profile <v>
+                              Named profile settings (e.g. 16k, 92k)
 
 ${CYAN}::${NC} ${BOLD}GPU${NC}
   llm devices                 List devices and free memory
@@ -67,7 +69,8 @@ ${CYAN}::${NC} ${BOLD}Benchmark${NC}
 ${CYAN}::${NC} ${BOLD}Server${NC}
   llm serve                   Start llama-server in the foreground
   llm serve <model>           Serve one model
-  llm serve --all             Expose every installed model (router mode)
+  llm serve <model>@<v>       Serve a named profile (e.g. bonsai@92k)
+  llm serve --all             Expose every installed model profile (router)
   llm serve --background      Start in the background
   llm serve status|stop|logs  Manage the background server
   llm serve logs --raw        Show the raw llama.cpp log

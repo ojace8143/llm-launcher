@@ -4,12 +4,18 @@
 cmd_launch() {
     local target=""
     local dry_run=0
+    local profile_override=""
     local -a passthrough=()
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -h|--help) help_launch; return 0 ;;
             --dry-run) dry_run=1 ;;
+            --profile)
+                [[ $# -ge 2 ]] || { err "--profile requires a value"; return 2; }
+                profile_override="$2"; shift ;;
+            --profile=*)
+                profile_override="${1#*=}" ;;
             -c|--ctx|--context)
                 [[ $# -ge 2 ]] || { err "$1 requires a value"; return 2; }
                 CONTEXT_SIZE="$2"; CLI_OVERRIDES[CONTEXT_SIZE]="$2"; shift ;;
@@ -65,7 +71,7 @@ cmd_launch() {
 
     local resolved=""
     local -a args=()
-    prepare_launch args resolved "$target" || {
+    prepare_launch args resolved "$target" "$profile_override" || {
         err "Unable to launch model: $target"
         return 1
     }
@@ -89,9 +95,11 @@ split settings, and long-term memory settings.
   llm launch default             Launch the default model
   llm launch select              Pick a model with fzf
   llm launch <model>             Launch a model by full or partial name
+  llm launch <model>@<variant>   Launch a named profile, e.g. bonsai@92k
   llm launch <model> -- -t 8     Pass flags through to llama-cli
 
 ${BOLD}Options${NC}
+  --profile NAME                 Named profile (default: <model>.sh)
   --dry-run                      Print the command instead of running it
   -c, --ctx N                    Override context size
       --ngl N                    Override GPU layers

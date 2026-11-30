@@ -3,6 +3,13 @@
 # Copy this file to <model-name-without-.gguf>.sh and edit it, or use:
 #   llm models config <model>
 #
+# Named profiles add a variant suffix, for example:
+#   <model-name-without-.gguf>.16k.sh
+#   <model-name-without-.gguf>.92k.sh
+# Select one with `--profile 92k` or `<model>@92k`. Manage named profiles with:
+#   llm models config <model> --profile 92k show
+#   llm models config <model> --profile 92k set CONTEXT_SIZE 94208
+#
 # Profiles are loaded by `llm launch`, `llm serve`, and router mode after
 # config.local.sh, so they override global settings for that model only.
 #
@@ -25,6 +32,7 @@
 # Available keys:
 #   CONTEXT_SIZE NGL THREADS THREADS_BATCH FLASH_ATTN PARALLEL
 #   TEMP TOP_P EXTRA_ARGS DEVICE SPLIT_MODE TENSOR_SPLIT MAIN_GPU FIT
+#   LLAMA_HOME LLAMA_BIN LLAMA_SERVER_BIN
 #
 # EXTRA_ARGS can be a string or a bash array:
 # EXTRA_ARGS="-ctk q4_0 -ctv q4_0"

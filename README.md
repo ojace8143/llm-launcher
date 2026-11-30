@@ -78,7 +78,7 @@ llm version                  Show version and paths
 
 llm devices                  List GPUs and free VRAM
 llm serve                    Run llama-server (OpenAI-compatible API + UI)
-llm serve --all              Serve every installed model (router mode)
+llm serve --all              Serve every installed model profile (router mode)
 llm opencode config          Print an OpenCode provider snippet
 llm opencode merge           Merge it into an existing OpenCode config
 llm pi config                Print a pi provider snippet
@@ -88,6 +88,7 @@ llm agent                    Web UI agent with read/search/edit tools
 llm models list              List local models
 llm models info <name>       Show size/path/profile/settings
 llm models config [model]    Per-model context, GPU, and split settings
+llm models config --profile  Edit a named profile (e.g. 16k, 92k)
 llm models add <path>        Add a .gguf to the models directory
 llm models download <url>    Download a .gguf file
 llm models alias <a> <m>     Set a readable model alias
@@ -239,11 +240,57 @@ TENSOR_SPLIT="50,50"
 NGL=99
 ```
 
+### Named profiles
+
+A model can have any number of named profiles. The default profile is
+`<model>.sh`; named profiles add a suffix:
+
+```text
+config/profiles/<model>.sh           default, optional
+config/profiles/<model>.<variant>.sh named, e.g. .16k.sh or .92k.sh
+```
+
+Variant names use letters, numbers, underscore, and dash. Select one with
+`--profile` or the `@` shorthand:
+
+```bash
+llm serve bonsai --profile 92k
+llm serve bonsai@92k
+llm launch bonsai@16k
+LLM_PROFILE=92k llm serve bonsai
+```
+
+Selection order is `--profile`, then `@variant`, then `LLM_PROFILE`, then the
+default `<model>.sh`. Passing conflicting `--profile` and `@variant` values is
+an error. When a model has named profiles but no default profile, a command
+without a selection stops and lists the variants instead of guessing.
+
+Manage named profiles with the same commands plus `--profile`:
+
+```bash
+llm models config bonsai --profile 92k show
+llm models config bonsai@92k show            # same as --profile 92k
+llm models config bonsai --profile 92k set CONTEXT_SIZE 94208
+llm models config bonsai --profile 92k edit
+llm models config bonsai --profile 92k remove
+llm models config bonsai --all remove        # default and every named profile
+llm models info bonsai@92k
+```
+
+`set` and `edit` create the variant file on first use. Model IDs follow the
+profile: the default profile keeps the alias (`bonsai`), and a named profile
+adds the variant (`bonsai.92k`). Router mode exposes one section per profile,
+so `llm serve --all` can load `bonsai.16k` or `bonsai.92k` on demand.
+
+`DEFAULT_MODEL` may also contain a variant, for example
+`DEFAULT_MODEL="bonsai@92k"`.
+
 Allowed profile keys:
 
 ```text
 CONTEXT_SIZE  NGL  THREADS  THREADS_BATCH  FLASH_ATTN  PARALLEL
 TEMP  TOP_P  EXTRA_ARGS  DEVICE  SPLIT_MODE  TENSOR_SPLIT  MAIN_GPU  FIT
+LLAMA_HOME  LLAMA_BIN  LLAMA_SERVER_BIN
 ```
 
 Behavior worth knowing:
@@ -252,12 +299,13 @@ Behavior worth knowing:
   profile above can therefore sit on top of a global two-GPU configuration
   without clearing the split values.
 - `DEVICE="none"` forces CPU-only for one model.
-- Router mode generates a section per model, so `llm serve --all` honors the
-  profiles. Server options such as host, port, API key, and tools remain global.
-- `llm serve <model>` and `llm launch <model>` load the profile after the global
-  configuration.
-- `llm opencode config` and `llm pi config` use the per-model context size when
-  generating model limits.
+- Router mode generates a section per model profile, so `llm serve --all`
+  honors the default and named profiles. Server options such as host, port, API
+  key, and tools remain global.
+- `llm serve <model>` and `llm launch <model>` load the selected profile after
+  the global configuration.
+- `llm opencode config` and `llm pi config` emit one entry per profile and use
+  that profile's context size for model limits.
 
 `llm config check` validates every profile, and `llm serve --all --dry-run`
 prints the generated preset.
@@ -308,9 +356,19 @@ llm serve --raw           # raw output on the terminal
 llm serve logs            # clean log
 llm serve logs --raw      # raw log
 llm serve logs -f --raw   # follow the raw log
+llm serve logs -f         # follow the clean log, colored on a terminal
+llm serve logs --no-color # plain text, e.g. for pipes and files
+llm serve logs --color=always -f | less -R
 ```
 
 `--raw` changes only the terminal view; both files are still written.
+
+The clean log file stores plain text. Color is applied when the log is
+displayed, so `llm serve logs` is colored regardless of whether the server was
+started in the foreground, in the background, or by a non-interactive process.
+`--color` defaults to `auto`, which enables color only when stdout is a
+terminal. Older log files that already contain escape codes are normalized on
+display.
 
 Both files rotate at 50 MiB and keep three older copies (`server.log.1` through
 `server.log.3`, same for `server.raw.log`), so a long-running server cannot fill
@@ -351,8 +409,9 @@ Aliases become preset section names, `--alias` values for single-model mode,
 and OpenCode or pi model IDs. Without an alias, the GGUF filename stem is
 sanitized and used as the model ID.
 
-Router mode applies each model's profile when it loads that model, so context,
-device, split, and generation settings can differ per model. Configure them with
+Router mode applies each model profile when it loads that model, so context,
+device, split, and generation settings can differ per profile. Named profiles
+become their own sections (`bonsai.16k`, `bonsai.92k`). Configure them with
 `llm models config`. Server-level options such as host, port, and tools remain
 global.
 
@@ -468,10 +527,11 @@ Start llm-launcher with the same `SERVER_API_KEY`.
 - Use `llm serve --all --no-tools`, not `llm agent`. OpenCode supplies its own
   tools; enabling llama-server's built-in tools creates a second, competing
   tool layer.
-- `limit.context` comes from the model profile, or from the global
-  `CONTEXT_SIZE` when the model has no profile. llama.cpp reports the model's
-  maximum context in `/v1/models`, not the configured value, so OpenCode needs
-  this explicitly.
+- `limit.context` comes from the active model profile, or from the global
+  `CONTEXT_SIZE` when the model has no profile. Each named profile gets its own
+  entry, for example `bonsai.92k`. llama.cpp reports the model's maximum
+  context in `/v1/models`, not the configured value, so OpenCode needs this
+  explicitly.
 - Tool calling depends on the model's chat template and on `--jinja`, which is
   enabled by default in the current llama.cpp build.
 - Changing models in OpenCode may trigger a load and unload cycle. This is
@@ -588,7 +648,8 @@ MCP servers can add tools. See `config/mcp.example.json`.
 - `config/config.local.sh` contains your settings and is gitignored.
 - Set values with `llm config set KEY VALUE` or edit them through
   `llm config edit`.
-- Per-model overrides live in `config/profiles/<model>.sh` (gitignored; see
+- Per-model overrides live in `config/profiles/<model>.sh`, and named profiles
+  in `config/profiles/<model>.<variant>.sh` (gitignored; see
   `config/profiles/example.sh`). Manage them with `llm models config`.
 - Model aliases are stored as `MODEL_ALIASES="alias=model,..."` in the local
   config. Prefer `llm models alias <alias> <model>` over editing the string by
