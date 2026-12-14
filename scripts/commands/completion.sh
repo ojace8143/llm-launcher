@@ -14,7 +14,7 @@ completion_bash() {
     cat <<'EOF'
 _llm_complete() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
-    local commands="help launch config health version models devices serve opencode pi agent setup completion bench"
+    local commands="help launch config health version models devices serve opencode pi agent sync setup completion bench"
     if (( COMP_CWORD == 1 )); then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
         return
@@ -31,6 +31,9 @@ _llm_complete() {
             ;;
         pi)
             COMPREPLY=( $(compgen -W "run config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output --reasoning" -- "$cur") )
+            ;;
+        sync)
+            COMPREPLY=( $(compgen -W "host --pi --opencode --key --file --server-ip --save --dry-run" -- "$cur") )
             ;;
         agent)
             COMPREPLY=( $(compgen -W "--workspace --shell --full --tools --mcp --sandbox --model --port --host --api-key --no-open --background --dry-run" -- "$cur") )
@@ -91,6 +94,7 @@ _llm() {
         serve) _values 'serve' status stop logs restart --background --open --all --router --agent --tools --no-tools --model --profile --alias --models-max --memory-margin --host --port --workspace --mcp --sandbox --no-ui --raw --color --no-color --dry-run ;;
         opencode) _values 'opencode' config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output ;;
         pi) _values 'pi' run config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output --reasoning ;;
+        sync) _values 'sync' host --pi --opencode --key --file --server-ip --save --dry-run ;;
         agent) _values 'agent' --workspace --shell --full --tools --mcp --sandbox --model --port --host --no-open --background --dry-run ;;
         bench) _values 'bench' --model --devices --contexts --ngl --threads --reps --warmup --delay --baseline --cooldown --quick --compare --json --csv --save --dry-run --parallel ;;
     esac

@@ -90,6 +90,14 @@ ${CYAN}::${NC} ${BOLD}pi${NC}
   llm pi config --merge       Merge into ~/.pi/agent/models.json
   llm pi merge                Alias for config --merge
 
+${CYAN}::${NC} ${BOLD}Sync${NC}
+  llm sync <host> --pi        Push pi config to another machine over SSH
+  llm sync <host> --opencode  Push opencode config
+  llm sync <host> --key       Push the server key (env file, mode 600)
+  llm sync <host> --file <p>  Push one extra file under \$HOME
+  llm sync <host> --dry-run   Show what would change
+  llm sync host add|list|remove  Manage saved hosts
+
 ${CYAN}::${NC} ${BOLD}Agent${NC}
   llm agent                   Web UI agent with read/search/edit tools
   llm agent --shell           Also allow shell commands

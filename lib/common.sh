@@ -23,7 +23,7 @@ LLM_HOME="${LLM_HOME:-$(cd "$_COMMON_DIR/.." && pwd)}"
 export LLM_HOME
 
 LLM_CONFIG="${LLM_CONFIG:-$LLM_HOME/config/config.local.sh}"
-VERSION="${VERSION:-0.5.2}"
+VERSION="${VERSION:-0.6.0}"
 
 PROFILE_TOOLS="read_file,file_glob_search,grep_search,get_info,write_file,edit_file"
 ALL_TOOLS="read_file,file_glob_search,grep_search,get_info,write_file,edit_file,exec_shell_command"

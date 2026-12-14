@@ -2,6 +2,8 @@
 config/.configured
 config/config.local.sh
 config/config.local.sh.bak.*
+# Saved `llm sync` hosts (ssh targets, personal)
+config/sync-hosts.conf
 
 # Per-model profiles are tracked. They hold model tuning only; keep secrets
 # in config/config.local.sh, which stays ignored.
@@ -26,3 +28,9 @@ llama.cpp/build/
 *.so
 CMakeCache.txt
 CMakeFiles/
+
+# Scratch, local docs and tools, and profile backups (not part of the repo)
+.tmp/
+docs/
+tools/
+config/profiles/*.bak

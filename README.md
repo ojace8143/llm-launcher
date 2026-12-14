@@ -85,6 +85,10 @@ llm pi config                Print a pi provider snippet
 llm pi run <model>           Start pi with that model's profile and PI_ARGS
 llm pi merge                 Merge it into ~/.pi/agent/models.json
 llm agent                    Web UI agent with read/search/edit tools
+llm sync <host> --pi         Push pi config to another machine over SSH
+llm sync <host> --opencode   Push opencode config
+llm sync <host> --key        Push the local server key (env file, mode 600)
+llm sync host add <n> <t>    Save a host under a short name
 
 llm models list              List local models
 llm models info <name>       Show size/path/profile/settings
@@ -114,6 +118,32 @@ llm opencode merge
 llm pi merge
 llm health
 ```
+
+## Syncing to another machine
+
+`llm sync` pushes your pi and opencode configs, the server key, and any extra
+files to another machine over SSH with rsync. It is push only, and the remote
+does not need llm-launcher.
+
+```bash
+llm sync 192.168.1.20 --pi --opencode --key   # first run; offers to save a name
+llm sync laptop --pi --dry-run                # preview, change nothing
+llm sync laptop --file ~/.bashrc              # one extra file under $HOME
+llm sync host list
+llm sync host remove laptop
+```
+
+- A target is always required. Nothing is sent by default.
+- Connection details come from `~/.ssh/config`, so a saved name can be an alias.
+- Pi and opencode files are copied through an include list. Sessions, auth,
+  and service files are not sent.
+- `127.0.0.1` in the synced provider URLs becomes this machine's address. Use
+  `--server-ip <ip>` to override the detected address.
+- The server must bind beyond loopback for the remote to reach it, for example
+  `llm config set SERVER_HOST 0.0.0.0`.
+- The key goes to `~/.config/llm-sync/env` (mode 600). The remote shell rc
+  sources that file. Replaced remote files are kept as `<name>.bak.<timestamp>`.
+- Saved hosts live in `config/sync-hosts.conf`, which is gitignored.
 
 ## Using `llm` from anywhere
 
