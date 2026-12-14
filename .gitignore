@@ -3,9 +3,8 @@ config/.configured
 config/config.local.sh
 config/config.local.sh.bak.*
 
-# Per-model profiles (keep the example)
-config/profiles/*.sh
-!config/profiles/example.sh
+# Per-model profiles are tracked. They hold model tuning only; keep secrets
+# in config/config.local.sh, which stays ignored.
 
 # Run state
 run/

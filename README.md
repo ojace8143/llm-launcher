@@ -82,6 +82,7 @@ llm serve --all              Serve every installed model profile (router mode)
 llm opencode config          Print an OpenCode provider snippet
 llm opencode merge           Merge it into an existing OpenCode config
 llm pi config                Print a pi provider snippet
+llm pi run <model>           Start pi with that model's profile and PI_ARGS
 llm pi merge                 Merge it into ~/.pi/agent/models.json
 llm agent                    Web UI agent with read/search/edit tools
 
@@ -90,6 +91,8 @@ llm models info <name>       Show size/path/profile/settings
 llm models config [model]    Per-model context, GPU, and split settings
 llm models config --profile  Edit a named profile (e.g. 16k, 92k)
 llm models add <path>        Add a .gguf to the models directory
+llm models remove <target>   Delete a model or a named profile
+llm models remove            Pick models and profiles to delete
 llm models download <url>    Download a .gguf file
 llm models alias <a> <m>     Set a readable model alias
 llm models aliases           List model aliases
@@ -218,6 +221,21 @@ llm models config <model> edit       # open the profile in $EDITOR
 llm models config <model> remove
 ```
 
+Delete a named profile without touching the model:
+
+```bash
+llm models remove bonsai@16k         # only config/profiles/...16k.sh
+llm models remove bonsai.16k         # same, model-ID form
+llm models remove bonsai@16k bonsai@32k
+llm models remove                    # fzf picker: models and profiles, TAB to multi-select
+llm models remove bonsai             # .gguf plus every profile for that model
+llm models remove --keep-profiles bonsai
+```
+
+Removing a whole model also removes its aliases and clears `DEFAULT_MODEL` if it
+pointed at that model. The picker asks for confirmation; exact names delete
+immediately, and `--yes` skips the picker prompt.
+
 Profiles live in `config/profiles/<model-name-without-.gguf>.sh` and are
 gitignored. A typical pair looks like this:
 
@@ -289,7 +307,8 @@ Allowed profile keys:
 
 ```text
 CONTEXT_SIZE  NGL  THREADS  THREADS_BATCH  FLASH_ATTN  PARALLEL
-TEMP  TOP_P  EXTRA_ARGS  DEVICE  SPLIT_MODE  TENSOR_SPLIT  MAIN_GPU  FIT
+TEMP  TOP_P  EXTRA_ARGS  PI_ARGS  DEVICE  SPLIT_MODE  TENSOR_SPLIT
+MAIN_GPU  FIT
 LLAMA_HOME  LLAMA_BIN  LLAMA_SERVER_BIN
 ```
 
@@ -546,7 +565,25 @@ generates the same provider for every alias:
 llm models alias fast Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
 llm serve fast --background
 llm pi merge
-pi --provider local --model fast
+llm pi run fast
+```
+
+`llm pi run` resolves the model (aliases, partial names, and `@variant` work),
+loads its profile, and execs `pi` with the matching model ID plus that profile's
+`PI_ARGS`. Pi's own flags go after `--`:
+
+```bash
+llm pi run bonsai@52k
+llm pi run fast -- --thinking high
+llm pi run bonsai@52k --dry-run
+```
+
+Pi has no per-model tool settings in `models.json`, so tool changes have to come
+from CLI flags. `PI_ARGS` keeps those flags in the model profile:
+
+```bash
+# config/profiles/Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.52k.sh
+PI_ARGS="--exclude-tools SubagentWorkflow,Agent,get_subagent_result,steer_subagent,subagent"
 ```
 
 `llm pi config` prints a valid snippet without touching anything:

@@ -55,6 +55,7 @@ cmd_pi() {
     [[ $# -gt 0 ]] && shift
 
     case "$sub" in
+        run) pi_run "$@" ;;
         config) pi_config "$@" ;;
         merge) pi_config --merge "$@" ;;
         ""|help|-h|--help) help_pi ;;
@@ -546,12 +547,91 @@ pi_render_config() {
     printf '}\n'
 }
 
+# Launch pi against a local model and apply that profile's PI_ARGS.
+pi_run() {
+    local dry_run=0 model_query="" provider="${PI_PROVIDER_ID:-local}"
+    local -a forward=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run) dry_run=1 ;;
+            --provider)
+                [[ $# -ge 2 ]] || { err "--provider requires a value"; return 2; }
+                provider="$2"; shift ;;
+            --) shift; forward+=("$@"); break ;;
+            -h|--help) help_pi; return 0 ;;
+            -*) err "Unknown pi run option: $1 (pass pi flags after --)"; return 2 ;;
+            *)
+                if [[ -n "$model_query" ]]; then
+                    err "Unexpected argument: $1"
+                    return 2
+                fi
+                model_query="$1"
+                ;;
+        esac
+        shift
+    done
+
+    model_query="${model_query:-${DEFAULT_MODEL:-}}"
+    if [[ -z "$model_query" ]]; then
+        err "No model selected. Set DEFAULT_MODEL or pass a model."
+        return 1
+    fi
+
+    local selection query variant resolved
+    selection="$(resolve_profile_selection "$model_query" "")" || return 1
+    IFS=$'\t' read -r query variant <<<"$selection"
+
+    resolved="$(resolve_model_or_alias "$query")" || {
+        err "Model not found: $query"
+        return 1
+    }
+    [[ -n "$resolved" ]] || return 1
+    resolved="$(absolute_model_path "$resolved")" || {
+        err "Unable to resolve model path: $resolved"
+        return 1
+    }
+
+    if ! PROFILE_VARIANT="$(select_profile_variant "$resolved" "$variant")"; then
+        return 1
+    fi
+    load_profile "$resolved"
+
+    local model_id
+    model_id="$(alias_for_model "$resolved")"
+    if [[ -n "$PROFILE_VARIANT" ]]; then
+        model_id="$model_id.$PROFILE_VARIANT"
+    fi
+
+    local -a pi_extra=()
+    if [[ "$(declare -p PI_ARGS 2>/dev/null)" == declare\ -a* ]]; then
+        pi_extra=("${PI_ARGS[@]}")
+    elif [[ -n "${PI_ARGS:-}" ]]; then
+        read -r -a pi_extra <<<"$PI_ARGS"
+    fi
+
+    local -a cmd=(pi --provider "$provider" --model "$model_id")
+    cmd+=("${pi_extra[@]}")
+    cmd+=("${forward[@]}")
+
+    if (( dry_run )); then
+        printf 'cd %q && ' "$PWD"
+        print_argv "${cmd[@]}"
+        return 0
+    fi
+
+    have_cmd pi || die "pi not found. Install it from https://pi.dev"
+    exec "${cmd[@]}"
+}
+
 help_pi() {
     cat <<EOF
 ${BOLD}llm pi${NC} <subcommand>
 
 Generate a pi (pi.dev) provider configuration for the local llama-server.
 
+  llm pi run [model]            Start pi with one model and its PI_ARGS
+  llm pi run --dry-run [model]  Print the command instead of running it
   llm pi config                 Print a provider snippet for all models
   llm pi config --model NAME    Generate a snippet for one model
   llm pi config --model N@V     Limit to one named profile
@@ -572,7 +652,13 @@ ${BOLD}Recommended setup${NC}
   llm models alias fast my-fast.gguf
   llm serve fast --background
   llm pi merge
-  pi --provider local --model fast
+  llm pi run fast
+
+${BOLD}Per-model pi flags${NC}
+  PI_ARGS in a profile is passed to pi for that model, for example:
+    PI_ARGS="--exclude-tools SubagentWorkflow,Agent,get_subagent_result"
+  Set it with 'llm models config <model>@<variant> set PI_ARGS ...'.
+  'llm pi run <model>' applies it; 'llm pi run <model> -- <args>' adds more.
 
 ${DIM}pi reads providers from ~/.pi/agent/models.json. Each model is listed
 explicitly with its llama-server alias, context window, and output limit.

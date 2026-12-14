@@ -23,13 +23,13 @@ LLM_HOME="${LLM_HOME:-$(cd "$_COMMON_DIR/.." && pwd)}"
 export LLM_HOME
 
 LLM_CONFIG="${LLM_CONFIG:-$LLM_HOME/config/config.local.sh}"
-VERSION="${VERSION:-0.5.1}"
+VERSION="${VERSION:-0.5.2}"
 
 PROFILE_TOOLS="read_file,file_glob_search,grep_search,get_info,write_file,edit_file"
 ALL_TOOLS="read_file,file_glob_search,grep_search,get_info,write_file,edit_file,exec_shell_command"
 
 # Keys allowed in a per-model profile (config/profiles/<model>.sh).
-PROFILE_KEYS="CONTEXT_SIZE NGL THREADS THREADS_BATCH FLASH_ATTN PARALLEL TEMP TOP_P EXTRA_ARGS DEVICE SPLIT_MODE TENSOR_SPLIT MAIN_GPU FIT LLAMA_HOME LLAMA_BIN LLAMA_SERVER_BIN"
+PROFILE_KEYS="CONTEXT_SIZE NGL THREADS THREADS_BATCH FLASH_ATTN PARALLEL TEMP TOP_P EXTRA_ARGS PI_ARGS DEVICE SPLIT_MODE TENSOR_SPLIT MAIN_GPU FIT LLAMA_HOME LLAMA_BIN LLAMA_SERVER_BIN"
 
 # Runtime flags given on the command line. These are re-applied after a profile
 # is loaded so CLI options beat both global config and per-model profiles.
@@ -1012,6 +1012,62 @@ validate_gpu_config() {
         return 1
     fi
 
+    validate_reasoning_args
+}
+
+# Thinking can consume the whole output budget, leaving no answer. The floor
+# guarantees a minimum output length, so the thinking budget must be lower than
+# that floor. Unrestricted (-1) thinking with a floor is the same trap.
+# Usage: called by validate_gpu_config; reads EXTRA_ARGS.
+validate_reasoning_args() {
+    local -a extra=()
+    collect_extra_args extra
+    (( ${#extra[@]} > 0 )) || return 0
+
+    local budget="" floor="" have_budget=0 thinking_off=0 i
+    for (( i = 0; i < ${#extra[@]}; i++ )); do
+        case "${extra[$i]}" in
+            --reasoning-budget)
+                have_budget=1
+                budget="${extra[$((i + 1))]:-}"
+                ;;
+            --reasoning-budget=*)
+                have_budget=1
+                budget="${extra[$i]#*=}"
+                ;;
+            --reasoning-max-tokens-floor)
+                floor="${extra[$((i + 1))]:-}"
+                ;;
+            --reasoning-max-tokens-floor=*)
+                floor="${extra[$i]#*=}"
+                ;;
+            --reasoning)
+                [[ "${extra[$((i + 1))]:-}" == "off" ]] && thinking_off=1
+                ;;
+            --reasoning=off)
+                thinking_off=1
+                ;;
+        esac
+    done
+
+    (( thinking_off )) && return 0
+    [[ "$floor" =~ ^[0-9]+$ ]] || return 0
+    (( floor > 0 )) || return 0
+
+    if (( ! have_budget )) || [[ "$budget" == "-1" ]] || [[ -z "$budget" ]]; then
+        err "--reasoning-max-tokens-floor $floor requires a --reasoning-budget lower than $floor"
+        err "Unrestricted thinking can consume the guaranteed output and return no answer."
+        return 1
+    fi
+    if [[ ! "$budget" =~ ^[0-9]+$ ]]; then
+        err "Invalid --reasoning-budget value: $budget"
+        return 1
+    fi
+    if (( budget >= floor )); then
+        err "--reasoning-budget $budget must be lower than --reasoning-max-tokens-floor $floor"
+        err "Thinking would consume the guaranteed output and return no answer."
+        return 1
+    fi
     return 0
 }
 

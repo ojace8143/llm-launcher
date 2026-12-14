@@ -30,13 +30,17 @@ _llm_complete() {
             COMPREPLY=( $(compgen -W "config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output" -- "$cur") )
             ;;
         pi)
-            COMPREPLY=( $(compgen -W "config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output --reasoning" -- "$cur") )
+            COMPREPLY=( $(compgen -W "run config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output --reasoning" -- "$cur") )
             ;;
         agent)
             COMPREPLY=( $(compgen -W "--workspace --shell --full --tools --mcp --sandbox --model --port --host --api-key --no-open --background --dry-run" -- "$cur") )
             ;;
         models)
-            COMPREPLY=( $(compgen -W "list default info config add remove download alias aliases" -- "$cur") )
+            if [[ "${COMP_WORDS[2]:-}" == "remove" ]]; then
+                COMPREPLY=( $(compgen -W "--keep-profiles --yes" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "list default info config add remove download alias aliases" -- "$cur") )
+            fi
             ;;
         devices)
             COMPREPLY=( $(compgen -W "--json" -- "$cur") )
@@ -77,10 +81,16 @@ _llm() {
     fi
     case "${words[2]}" in
         config) _values 'config' show edit get set unset reset path open check default device split tensor-split main-gpu cuda context ngl threads flash parallel temp top-p extra-args memory host port api-key tools workspace mcp ;;
-        models) _values 'models' list default info config add remove download alias aliases ;;
+        models)
+            if [[ "${words[3]:-}" == "remove" ]]; then
+                _values 'remove' --keep-profiles --yes
+            else
+                _values 'models' list default info config add remove download alias aliases
+            fi
+            ;;
         serve) _values 'serve' status stop logs restart --background --open --all --router --agent --tools --no-tools --model --profile --alias --models-max --memory-margin --host --port --workspace --mcp --sandbox --no-ui --raw --color --no-color --dry-run ;;
         opencode) _values 'opencode' config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output ;;
-        pi) _values 'pi' config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output --reasoning ;;
+        pi) _values 'pi' run config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output --reasoning ;;
         agent) _values 'agent' --workspace --shell --full --tools --mcp --sandbox --model --port --host --no-open --background --dry-run ;;
         bench) _values 'bench' --model --devices --contexts --ngl --threads --reps --warmup --delay --baseline --cooldown --quick --compare --json --csv --save --dry-run --parallel ;;
     esac

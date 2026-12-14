@@ -128,23 +128,233 @@ models_add() {
 }
 
 models_remove() {
-    local name="${1:-}"
-    [[ -n "$name" ]] || { err "Usage: llm models remove <name>"; return 2; }
-    local resolved
-    resolved="$(resolve_model "$name")" || { err "Model not found: $name"; return 1; }
-    [[ -n "$resolved" ]] || return 1
-    [[ "$resolved" != /* ]] && resolved="$MODEL_DIR/$resolved"
+    local assume_yes=0 keep_profiles=0
+    local -a targets=()
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help) help_models; return 0 ;;
+            -y|--yes) assume_yes=1 ;;
+            --keep-profiles) keep_profiles=1 ;;
+            -*) err "Unknown remove option: $1"; return 2 ;;
+            *) targets+=("$1") ;;
+        esac
+        shift
+    done
 
-    rm -f "$resolved" || die "Unable to remove $resolved"
-    info "Removed: $resolved"
+    if (( ${#targets[@]} == 0 )); then
+        if [[ ! -t 0 || ! -t 1 ]]; then
+            err "Usage: llm models remove <model>[@<variant>] [...]"
+            err "Run it in a terminal for the interactive picker."
+            return 2
+        fi
+        models_remove_pick "$keep_profiles" "$assume_yes"
+        return $?
+    fi
+
+    local rc=0 target
+    for target in "${targets[@]}"; do
+        models_remove_target "$target" "$keep_profiles" || rc=1
+    done
+    return "$rc"
+}
+
+# Resolve without ever opening the fzf picker. Used while probing dotted names.
+_models_remove_resolve_quiet() {
+    local out
+    out="$(resolve_model_or_alias "$1" </dev/null 2>/dev/null)" || return 1
+    [[ -n "$out" ]] || return 1
+    printf '%s\n' "$out"
+}
+
+# Interpret TARGET as "<model>.<variant>" when it did not resolve directly.
+# Prints "<model-path>\t<variant>", but only when that exact profile exists.
+_models_remove_dotted() {
+    local target="$1"
+    [[ "$target" != /* && "$target" == *.* ]] || return 1
+
+    local rest="$target" base variant resolved
+    local -a matches=()
+    while [[ "$rest" == *.* ]]; do
+        base="${rest%.*}"
+        variant="${rest##*.}"
+        rest="$base"
+        [[ -n "$base" && -n "$variant" ]] || continue
+        _profile_variant_valid "$variant" || continue
+        resolved="$(_models_remove_resolve_quiet "$base")" || continue
+        resolved="$(absolute_model_path "$resolved")" || continue
+        [[ -f "$(profile_path "$resolved" "$variant")" ]] || continue
+        matches+=("$resolved"$'\t'"$variant")
+    done
+
+    if (( ${#matches[@]} == 0 )); then
+        return 1
+    fi
+    if (( ${#matches[@]} > 1 )); then
+        err "Ambiguous profile target: $target"
+        local m
+        for m in "${matches[@]}"; do
+            IFS=$'\t' read -r resolved variant <<<"$m"
+            err "  $(alias_for_model "$resolved").$variant"
+        done
+        return 2
+    fi
+    printf '%s\n' "${matches[0]}"
+}
+
+models_remove_target() {
+    local target="$1" keep_profiles="${2:-0}"
+    local name variant resolved line rc=0
+
+    IFS=$'\t' read -r name variant <<<"$(split_model_variant "$target")"
+
+    if resolved="$(resolve_model_or_alias "$name")" && [[ -n "$resolved" ]]; then
+        resolved="$(absolute_model_path "$resolved")" || {
+            err "Unable to resolve model path: $resolved"
+            return 1
+        }
+        if [[ -n "$variant" ]]; then
+            models_remove_profile "$resolved" "$variant"
+        else
+            models_remove_model "$resolved" "$keep_profiles"
+        fi
+        return $?
+    fi
+
+    line="$(_models_remove_dotted "$target")" || rc=$?
+    if (( rc == 0 )); then
+        IFS=$'\t' read -r resolved variant <<<"$line"
+        models_remove_profile "$resolved" "$variant"
+        return $?
+    fi
+    if (( rc == 2 )); then
+        return 1
+    fi
+
+    err "Model not found: $target"
+    return 1
+}
+
+# Warn when the running server is using the model or profile being removed.
+_models_remove_active_warning() {
+    local model="$1" variant="${2-}"
+    local metafile="${RUN_DIR:-$LLM_HOME/run}/server.meta"
+    [[ -f "$metafile" ]] || return 0
+
+    local mode desc profile
+    IFS=$'\t' read -r mode _ desc _ _ _ profile <"$metafile" || true
+    [[ "${mode:-}" == "single" ]] || return 0
+    [[ -n "${desc:-}" && "$desc" == *"${model##*/}"* ]] || return 0
+
+    local wanted="$variant"
+    [[ "$wanted" == "default" ]] && wanted=""
+    if [[ -n "$wanted" && "${profile:-}" != "$wanted" ]]; then
+        return 0
+    fi
+
+    if [[ -n "${profile:-}" ]]; then
+        warn "The running server is using profile '${profile}' of this model."
+    else
+        warn "The running server is using this model."
+    fi
+    warn "It keeps the loaded weights until 'llm serve restart'."
+    return 0
+}
+
+models_remove_profile() {
+    local model="$1" variant="$2"
+    local file
+
+    if ! _profile_variant_valid "$variant"; then
+        err "Invalid profile name '$variant' (use letters, numbers, underscore, or dash)"
+        return 2
+    fi
+
+    file="$(profile_path "$model" "$variant")"
+    if [[ ! -f "$file" ]]; then
+        if [[ "$variant" == "default" ]]; then
+            err "No default profile for ${model##*/}"
+        else
+            err "No profile '$variant' for ${model##*/}"
+        fi
+        local -a variants=()
+        mapfile -t variants < <(profile_variants "$model")
+        local v
+        if (( ${#variants[@]} > 0 )); then
+            err "Available profiles for $(alias_for_model "$model"):"
+            for v in "${variants[@]}"; do
+                err "  $v"
+            done
+        fi
+        if [[ -f "$(profile_path "$model" "")" ]]; then
+            err "  default"
+        fi
+        return 1
+    fi
+
+    _models_remove_active_warning "$model" "$variant"
+
+    rm -f "$file" || die "Unable to remove $file"
+    info "Removed profile: $file"
+
+    local base="${model##*/}" wanted="$variant"
+    [[ "$wanted" == "default" ]] && wanted=""
+
+    local default_hit=0
+    if [[ -n "$wanted" ]]; then
+        if [[ "${DEFAULT_MODEL:-}" == "$base@$wanted" ||
+            "${DEFAULT_MODEL:-}" == "$base.$wanted" ]]; then
+            default_hit=1
+        fi
+    elif [[ "${DEFAULT_MODEL:-}" == "$base" ]]; then
+        default_hit=1
+    fi
+    if (( default_hit )); then
+        config_set DEFAULT_MODEL ""
+        info "Default model cleared"
+    fi
+
+    if [[ -z "$wanted" ]]; then
+        local -a remaining=()
+        mapfile -t remaining < <(profile_variants "$model")
+        if (( ${#remaining[@]} > 0 )); then
+            warn "No default profile left for ${model##*/}; select a variant with @<variant>."
+        fi
+    fi
+}
+
+# List every profile file that belongs to MODEL, default first.
+models_remove_profile_files() {
+    local model="$1" variant
+    local default_file
+    default_file="$(profile_path "$model" "")"
+    if [[ -f "$default_file" ]]; then
+        printf '%s\n' "$default_file"
+    fi
+    while IFS= read -r variant; do
+        [[ -n "$variant" ]] || continue
+        printf '%s\n' "$(profile_path "$model" "$variant")"
+    done < <(profile_variants "$model")
+}
+
+models_remove_model() {
+    local model="$1" keep_profiles="${2:-0}"
+    [[ -f "$model" ]] || { err "Model not found: $model"; return 1; }
+
+    _models_remove_active_warning "$model" ""
+
+    local -a profiles=()
+    mapfile -t profiles < <(models_remove_profile_files "$model")
+
+    rm -f "$model" || die "Unable to remove $model"
+    info "Removed: $model"
 
     local -a pairs=()
     local -a removed_aliases=()
     local alias target target_path pair joined=""
     while IFS=$'\t' read -r alias target; do
         target_path="$(alias_model_path "$target")"
-        if [[ "$target_path" == "$resolved" ||
-            "$target" == "${resolved##*/}" ]]; then
+        if [[ "$target_path" == "$model" ||
+            "$target" == "${model##*/}" ]]; then
             removed_aliases+=("$alias")
         else
             pairs+=("$alias=$target")
@@ -159,10 +369,135 @@ models_remove() {
         info "Removed alias(es): ${removed_aliases[*]}"
     fi
 
-    if [[ "$(basename "$resolved")" == "${DEFAULT_MODEL:-}" ]]; then
+    if [[ "${DEFAULT_MODEL:-}" != "" && "${DEFAULT_MODEL%%@*}" == "${model##*/}" ]]; then
         config_set DEFAULT_MODEL ""
         info "Default model cleared"
     fi
+
+    if (( ${#profiles[@]} == 0 )); then
+        return 0
+    fi
+    if (( keep_profiles )); then
+        info "Kept ${#profiles[@]} profile(s)"
+        return 0
+    fi
+
+    local profile_file
+    for profile_file in "${profiles[@]}"; do
+        rm -f "$profile_file" || die "Unable to remove $profile_file"
+        info "Removed profile: $profile_file"
+    done
+    return 0
+}
+
+# Build fzf rows: kind, model path, variant, profile path, display label.
+models_remove_rows() {
+    local model_dir="${MODEL_DIR:-}"
+    if [[ -n "$model_dir" && "$model_dir" != /* ]]; then
+        model_dir="$(cd "$model_dir" 2>/dev/null && pwd)" || model_dir="${MODEL_DIR:-}"
+    fi
+
+    local m stem id variant context label profile_file
+    while IFS= read -r m; do
+        [[ -n "$m" ]] || continue
+        stem="${m%.gguf}"
+        id="$(alias_for_model "$model_dir/$m")"
+        label="$m"
+        if [[ -n "$id" && "$id" != "$stem" ]]; then
+            label="$id ($m)"
+        fi
+        printf 'model\t%s\t\t\t%s\n' "$model_dir/$m" "$label"
+
+        while IFS= read -r variant; do
+            [[ -n "$variant" ]] || continue
+            profile_file="$(profile_path "$model_dir/$m" "$variant")"
+            context="$(context_for_model "$model_dir/$m" "$variant")"
+            label="    - $variant ($id.$variant)"
+            [[ "$context" =~ ^[0-9]+$ ]] && label+="  ctx $context"
+            printf 'profile\t%s\t%s\t%s\t%s\n' \
+                "$model_dir/$m" "$variant" "$profile_file" "$label"
+        done < <(profile_variants "$model_dir/$m")
+    done < <(list_models)
+}
+
+models_remove_confirm() {
+    local assume_yes="${1:-0}"
+    shift || true
+    local -a picks=("$@")
+    local line kind model variant profile label
+    local count=0
+
+    section "Remove"
+    for line in "${picks[@]}"; do
+        [[ -n "$line" ]] || continue
+        IFS=$'\t' read -r kind model variant profile label <<<"$line"
+        if [[ "$kind" == "profile" ]]; then
+            printf '  %sprofile%s %s\n' "$YELLOW" "$NC" "$profile"
+        else
+            printf '  %smodel%s   %s\n' "$RED" "$NC" "$model"
+        fi
+        count=$((count + 1))
+    done
+    if (( count == 0 )); then
+        return 1
+    fi
+    if (( assume_yes )); then
+        return 0
+    fi
+
+    local answer=""
+    printf '\nDelete %d item(s)? [y/N] ' "$count" >&2
+    read -r answer || answer=""
+    case "$answer" in
+        y|Y|yes|YES) return 0 ;;
+    esac
+    return 1
+}
+
+# shellcheck disable=SC2016  # fzf expands {2} and {4} itself.
+models_remove_pick() {
+    local keep_profiles="${1:-0}" assume_yes="${2:-0}"
+    require_fzf
+
+    local rows
+    rows="$(models_remove_rows)"
+    if [[ -z "$rows" ]]; then
+        warn "No .gguf models found in ${MODEL_DIR:-models}"
+        return 0
+    fi
+
+    local selection
+    selection="$(
+        printf '%s\n' "$rows" |
+            fzf --multi --height 70% --reverse --border \
+                --delimiter=$'\t' --with-nth=5 \
+                --prompt='Remove> ' \
+                --header='TAB selects multiple. Model rows delete the .gguf and its profiles.' \
+                --preview='f={4}; if [ -n "$f" ]; then echo "$f"; echo; cat "$f"; else du -h "{2}" 2>/dev/null; fi' \
+                || true
+    )"
+
+    [[ -n "$selection" ]] || return 0
+
+    local -a picks=()
+    mapfile -t picks <<<"$selection"
+
+    if ! models_remove_confirm "$assume_yes" "${picks[@]}"; then
+        info "Aborted"
+        return 0
+    fi
+
+    local line kind model variant profile label rc=0
+    for line in "${picks[@]}"; do
+        [[ -n "$line" ]] || continue
+        IFS=$'\t' read -r kind model variant profile label <<<"$line"
+        if [[ "$kind" == "profile" ]]; then
+            models_remove_profile "$model" "$variant" || rc=1
+        else
+            models_remove_model "$model" "$keep_profiles" || rc=1
+        fi
+    done
+    return "$rc"
 }
 
 models_info() {
@@ -517,6 +852,7 @@ models_config_menu() {
                 "Temperature" \
                 "Top-p" \
                 "Extra llama args" \
+                "Pi extra args" \
                 "Show effective settings" \
                 "Open profile in editor" \
                 "Remove profile" \
@@ -660,6 +996,16 @@ models_config_menu() {
                     info "Extra args set to: $value"
                 fi
                 ;;
+            "Pi extra args")
+                value="$(prompt_value "Pi extra args (empty = inherit)" "${PI_ARGS:-}")"
+                if [[ -z "$value" ]]; then
+                    profile_unset "$resolved" PI_ARGS
+                    info "Pi args removed (global value will be used)"
+                else
+                    profile_set "$resolved" PI_ARGS "$value"
+                    info "Pi args set to: $value"
+                fi
+                ;;
             "Show effective settings")
                 models_config_show "$resolved"
                 ;;
@@ -780,7 +1126,11 @@ ${BOLD}llm models${NC} <subcommand>
   llm models default               Choose the default model
   llm models info <name>[@<v>]     Show size, path, profiles, and settings
   llm models add <path> [--link]   Add a .gguf (copy, or symlink with --link)
-  llm models remove <name>         Delete a model
+  llm models remove <name>         Delete a model and all of its profiles
+  llm models remove <name>@<v>     Delete one named profile, keep the model
+  llm models remove                Pick models and profiles to delete
+  llm models remove --keep-profiles <name>
+                                   Delete a model but keep its profiles
   llm models download <url>        Download a .gguf file
   llm models alias <alias> <model> Set a readable API/OpenCode model alias
   llm models alias --remove <alias> Remove an alias
@@ -801,6 +1151,10 @@ ${BOLD}Per-model config${NC}
   --profile NAME                   Target a named profile (default: <model>.sh)
   <model>@<variant>                Same as --profile <variant>
                                    set/edit create the file on first use.
+
+  remove accepts <model>@<variant> and <model>.<variant>, and can take
+  several targets at once. Plain names delete the .gguf and every profile
+  that belongs to it. --yes skips the picker confirmation.
 
 ${DIM}Default profiles live in config/profiles/<model>.sh. Named profiles live in
 config/profiles/<model>.<variant>.sh and are selected with --profile or

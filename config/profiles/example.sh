@@ -31,8 +31,11 @@
 # Splitting is ignored automatically when DEVICE names a single device.
 # Available keys:
 #   CONTEXT_SIZE NGL THREADS THREADS_BATCH FLASH_ATTN PARALLEL
-#   TEMP TOP_P EXTRA_ARGS DEVICE SPLIT_MODE TENSOR_SPLIT MAIN_GPU FIT
+#   TEMP TOP_P EXTRA_ARGS PI_ARGS DEVICE SPLIT_MODE TENSOR_SPLIT MAIN_GPU FIT
 #   LLAMA_HOME LLAMA_BIN LLAMA_SERVER_BIN
+#
+# PI_ARGS is passed to pi by `llm pi run <model>`, for example:
+#   PI_ARGS="--exclude-tools SubagentWorkflow,Agent"
 #
 # EXTRA_ARGS can be a string or a bash array:
 # EXTRA_ARGS="-ctk q4_0 -ctv q4_0"

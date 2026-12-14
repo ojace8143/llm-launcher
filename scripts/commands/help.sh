@@ -48,6 +48,8 @@ ${CYAN}::${NC} ${BOLD}Diagnostics${NC}
 ${CYAN}::${NC} ${BOLD}Models${NC}
   llm models                  List local models
   llm models add <path>       Add a .gguf to the models directory
+  llm models remove <target>  Delete a model or a named profile
+  llm models remove           Pick models and profiles to delete (fzf)
   llm models download <url>   Download a .gguf file
   llm models alias <a> <m>    Set a readable model alias
   llm models aliases          List model aliases
@@ -83,6 +85,7 @@ ${CYAN}::${NC} ${BOLD}OpenCode${NC}
 
 ${CYAN}::${NC} ${BOLD}pi${NC}
   llm pi config               Print a pi provider snippet
+  llm pi run <model>          Start pi with that model's profile and PI_ARGS
   llm pi config --write       Write ~/.pi/agent/models.json
   llm pi config --merge       Merge into ~/.pi/agent/models.json
   llm pi merge                Alias for config --merge
