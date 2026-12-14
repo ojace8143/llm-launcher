@@ -12,6 +12,7 @@ trap 'rm -rf -- "$WORK"' EXIT
 REMOTE_HOME="$WORK/remote-home"
 STUB_BIN="$WORK/bin"
 HOSTS_FILE="$WORK/sync-hosts.conf"
+SSH_LOG="$WORK/ssh-connections.log"
 PASS=0
 FAIL=0
 
@@ -36,9 +37,12 @@ if [[ "${1:-}" == "-G" ]]; then
     printf 'hostname %s\n' "$2"
     exit 0
 fi
+# Log every connection so the test can check the shared-connection options.
+printf '%s\n' "$*" >>"${FAKE_SSH_LOG:-/dev/null}"
 while [[ "${1:-}" == -* ]]; do
     case "$1" in
         -o|-p|-l|-i) shift 2 ;;
+        -O) exit 0 ;;
         *) shift ;;
     esac
 done
@@ -52,7 +56,7 @@ STUB
 }
 
 runSync() {
-    PATH="$STUB_BIN:$PATH" FAKE_REMOTE_HOME="$REMOTE_HOME" \
+    PATH="$STUB_BIN:$PATH" FAKE_REMOTE_HOME="$REMOTE_HOME" FAKE_SSH_LOG="$SSH_LOG" \
         SYNC_HOSTS_FILE="$HOSTS_FILE" "$LLM_HOME/llm" sync "$@"
 }
 
@@ -118,6 +122,17 @@ main() {
     check "rc marker appears once" "$([[ "$marker_count" == 1 ]] && echo 1 || echo 0)"
     check "replaced models.json was kept as .bak" \
         "$(ls "$REMOTE_HOME/.pi/agent"/models.json.bak.* >/dev/null 2>&1 && echo 1 || echo 0)"
+
+    echo "== connection sharing"
+    local connections shared
+    connections="$(grep -c . "$SSH_LOG" || true)"
+    shared="$(grep -c 'ControlPath=' "$SSH_LOG" || true)"
+    check "every connection carries ControlPath" "$([[ "$connections" -gt 0 && "$connections" == "$shared" ]] && echo 1 || echo 0)"
+    check "connections use ControlMaster=auto" "$(grep -q 'ControlMaster=auto' "$SSH_LOG" && echo 1 || echo 0)"
+    check "the shared connection is closed with -O exit" "$(grep -q -- '-O exit' "$SSH_LOG" && echo 1 || echo 0)"
+    local rsync_lines
+    rsync_lines="$(grep 'rsync --server' "$SSH_LOG" || true)"
+    check "rsync connections share the connection" "$([[ "$rsync_lines" == *ControlPath=* ]] && echo 1 || echo 0)"
 
     echo "== saved hosts"
     runSync host add laptop 192.168.1.26 >/dev/null 2>&1

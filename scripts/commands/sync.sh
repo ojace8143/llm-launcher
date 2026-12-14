@@ -11,6 +11,20 @@ SYNC_ENV_FILE=".config/llm-sync/env"
 # Words that cannot be used as saved host names (they are subcommands).
 SYNC_RESERVED_NAMES="host"
 
+# SSH options shared by every connection in one run (set by cmd_sync). The
+# first connection authenticates; the rest reuse it, so you type a password once.
+SYNC_SSH_OPTS=()
+
+# Run ssh with the shared connection options.
+syncSsh() {
+    ssh "${SYNC_SSH_OPTS[@]}" "$@"
+}
+
+# Print the -e value for rsync so transfers reuse the shared connection.
+syncRsyncShell() {
+    printf 'ssh %s' "${SYNC_SSH_OPTS[*]}"
+}
+
 # Path of the saved-hosts file. SYNC_HOSTS_FILE overrides it (used by tests).
 syncHostsFile() {
     printf '%s\n' "${SYNC_HOSTS_FILE:-$LLM_HOME/config/sync-hosts.conf}"
@@ -182,11 +196,11 @@ syncRewriteAddress() {
 # <name>.bak.<ts>. Nothing is deleted on the remote side.
 syncPushDir() {
     local staged="$1" remote_rel="$2" target="$3" dry="$4" ts="$5"
-    local -a flags=(-a --itemize-changes --backup "--suffix=.bak.$ts")
+    local -a flags=(-a --itemize-changes --backup "--suffix=.bak.$ts" -e "$(syncRsyncShell)")
     if (( dry )); then
         flags+=(--dry-run)
     else
-        ssh "$target" "mkdir -p \"\$HOME/$remote_rel\"" ||
+        syncSsh "$target" "mkdir -p \"\$HOME/$remote_rel\"" ||
             { err "Could not create ~/$remote_rel on $target"; return 1; }
     fi
     info "Syncing ~/$remote_rel/ -> $target"
@@ -198,7 +212,7 @@ syncPushDir() {
 syncPushFile() {
     local path="$1" target="$2" dry="$3" ts="$4"
     local abs rel parent
-    local -a flags=(-a --itemize-changes --backup "--suffix=.bak.$ts")
+    local -a flags=(-a --itemize-changes --backup "--suffix=.bak.$ts" -e "$(syncRsyncShell)")
 
     abs="$(realpath -m -- "$path")"
     if [[ "$abs" != "$HOME"/* ]]; then
@@ -215,7 +229,7 @@ syncPushFile() {
     if (( dry )); then
         flags+=(--dry-run)
     else
-        ssh "$target" "mkdir -p \"\$HOME/$(printf '%q' "$parent")\"" ||
+        syncSsh "$target" "mkdir -p \"\$HOME/$(printf '%q' "$parent")\"" ||
             { err "Could not create the parent directory on $target"; return 1; }
     fi
     info "Syncing ~/$rel -> $target"
@@ -236,11 +250,11 @@ syncPushKey() {
     local remote_cmd
     remote_cmd="mkdir -p \"\$HOME/$SYNC_ENV_DIR\" && umask 077 && cat >\"\$HOME/$SYNC_ENV_FILE\" && chmod 600 \"\$HOME/$SYNC_ENV_FILE\""
     printf 'export LLM_LOCAL_API_KEY=%q\n' "$key" |
-        ssh "$target" "$remote_cmd" ||
+        syncSsh "$target" "$remote_cmd" ||
         { err "Could not write the key on $target"; return 1; }
     info "Wrote ~/$SYNC_ENV_FILE on $target (mode 600)"
 
-    if ! ssh "$target" sh -s <<'SYNC_RC_SCRIPT'
+    if ! syncSsh "$target" sh -s <<'SYNC_RC_SCRIPT'
 marker="# llm sync env"
 line='[ -f "$HOME/.config/llm-sync/env" ] && . "$HOME/.config/llm-sync/env"'
 found=0
@@ -398,12 +412,16 @@ cmd_sync() {
         esac
     fi
 
-    local stage ts rc=0
+    local stage mux_dir ts rc=0
     stage="$(mktemp -d)"
+    mux_dir="$(mktemp -d)"
     ts="$(date +%Y%m%d-%H%M%S)"
+    SYNC_SSH_OPTS=(-o ControlMaster=auto -o "ControlPath=$mux_dir/%C" -o ControlPersist=120)
     syncRunPush "$stage" "$ssh_target" "$dry_run" "$want_pi" "$want_opencode" \
         "$want_key" "$key" "$server_ip" "$ts" "${files[@]}" || rc=$?
-    rm -rf -- "$stage"
+    syncSsh -O exit "$ssh_target" >/dev/null 2>&1 || true
+    SYNC_SSH_OPTS=()
+    rm -rf -- "$stage" "$mux_dir"
     if (( rc != 0 )); then
         err "Sync to $ssh_target did not finish. Nothing after the failure was sent."
         return "$rc"
