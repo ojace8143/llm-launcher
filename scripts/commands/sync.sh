@@ -192,11 +192,12 @@ syncRewriteAddress() {
     done
 }
 
-# rsync STAGED into REMOTE_REL on TARGET. Replaced remote files are kept as
-# <name>.bak.<ts>. Nothing is deleted on the remote side.
+# rsync STAGED into REMOTE_REL on TARGET. Files are compared by content, so
+# identical files are skipped and get no backup. Replaced remote files are kept
+# as <name>.bak.<ts>. Nothing is deleted on the remote side.
 syncPushDir() {
     local staged="$1" remote_rel="$2" target="$3" dry="$4" ts="$5"
-    local -a flags=(-a --itemize-changes --backup "--suffix=.bak.$ts" -e "$(syncRsyncShell)")
+    local -a flags=(-a --checksum --itemize-changes --backup "--suffix=.bak.$ts" -e "$(syncRsyncShell)")
     if (( dry )); then
         flags+=(--dry-run)
     else
@@ -212,7 +213,7 @@ syncPushDir() {
 syncPushFile() {
     local path="$1" target="$2" dry="$3" ts="$4"
     local abs rel parent
-    local -a flags=(-a --itemize-changes --backup "--suffix=.bak.$ts" -e "$(syncRsyncShell)")
+    local -a flags=(-a --checksum --itemize-changes --backup "--suffix=.bak.$ts" -e "$(syncRsyncShell)")
 
     abs="$(realpath -m -- "$path")"
     if [[ "$abs" != "$HOME"/* ]]; then

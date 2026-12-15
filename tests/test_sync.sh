@@ -123,6 +123,17 @@ main() {
     check "replaced models.json was kept as .bak" \
         "$(ls "$REMOTE_HOME/.pi/agent"/models.json.bak.* >/dev/null 2>&1 && echo 1 || echo 0)"
 
+    echo "== identical content is skipped, no new backups"
+    local bak_before bak_after
+    bak_before="$(ls "$REMOTE_HOME/.pi/agent"/models.json.bak.* 2>/dev/null | wc -l)"
+    # Backup names carry a one-second timestamp; wait so a new backup cannot
+    # overwrite an existing one of the same name.
+    sleep 1
+    runSync 192.168.1.26 --pi --key >/dev/null 2>&1 </dev/null
+    check "repeat sync exits 0" "$([[ $? -eq 0 ]] && echo 1 || echo 0)"
+    bak_after="$(ls "$REMOTE_HOME/.pi/agent"/models.json.bak.* 2>/dev/null | wc -l)"
+    check "repeat sync with same content adds no backups" "$([[ "$bak_before" == "$bak_after" ]] && echo 1 || echo 0)"
+
     echo "== connection sharing"
     local connections shared
     connections="$(grep -c . "$SSH_LOG" || true)"
