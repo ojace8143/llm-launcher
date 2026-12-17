@@ -27,6 +27,13 @@ cmd_health() {
         check_fail "llama.cpp binary not found: ${LLAMA_BIN:-unset}"
     fi
 
+    local default_engine=""
+    if default_engine="$(engine_normalize "${DEFAULT_ENGINE:-llama.cpp}")"; then
+        check_ok "default engine valid: $default_engine"
+    else
+        check_fail "invalid DEFAULT_ENGINE: ${DEFAULT_ENGINE:-unset}"
+    fi
+
     if [[ -d "${MODEL_DIR:-}" ]]; then
         check_ok "model directory found: $MODEL_DIR"
     else

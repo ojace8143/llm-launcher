@@ -70,12 +70,14 @@ ${CYAN}::${NC} ${BOLD}Benchmark${NC}
 
 ${CYAN}::${NC} ${BOLD}Server${NC}
   llm serve                   Start llama-server in the foreground
-  llm serve <model>           Serve one model
+  llm serve <model>           Serve one model (llama.cpp default)
   llm serve <model>@<v>       Serve a named profile (e.g. bonsai@92k)
-  llm serve --all             Expose every installed model profile (router)
+  llm serve --engine ENGINE   llama.cpp (default), strata, or polystrata
+  llm serve <model>@<v>       Named profile (e.g. bonsai@92k, inkling@200k)
+  llm serve --all             Expose every llama.cpp profile (router)
   llm serve --background      Start in the background
   llm serve status|stop|logs  Manage the background server
-  llm serve logs --raw        Show the raw llama.cpp log
+  llm serve logs --raw        Show the raw server log
 
 ${CYAN}::${NC} ${BOLD}OpenCode${NC}
   llm opencode config         Print an OpenCode provider snippet

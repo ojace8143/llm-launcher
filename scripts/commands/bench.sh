@@ -129,6 +129,25 @@ cmd_bench() {
     fi
     [[ -f "$resolved_model" ]] || { err "Model file not found: $resolved_model"; return 1; }
 
+    local bench_engine="llama.cpp" bench_profile
+    bench_profile="$(profile_path "$resolved_model" "")"
+    if [[ -f "$bench_profile" ]]; then
+        if ! bench_engine="$(
+            unset ENGINE POLYSTRATA_MODEL POLYSTRATA_CONFIG STRATA_MODEL STRATA_CONFIG ENGINE_REASONING_EFFORT
+            # shellcheck disable=SC2034  # read by load_profile
+            PROFILE_VARIANT=""
+            load_profile "$resolved_model"
+            engine_resolve "" "${ENGINE:-}"
+        )"; then
+            bench_engine="llama.cpp"
+        fi
+    fi
+    if [[ "$bench_engine" != "llama.cpp" ]]; then
+        err "llm bench only supports llama.cpp profiles (this model uses $bench_engine)."
+        err "Use the engine's own benchmark (for example PolyStrata's polystrata.py benchmark)."
+        return 1
+    fi
+
     # Resolve devices
     if [[ -z "$devices_csv" ]]; then
         if [[ -n "${DEVICE:-}" ]]; then

@@ -34,3 +34,6 @@ CMakeFiles/
 docs/
 tools/
 config/profiles/*.bak
+
+# Draft models (DSpark and similar)
+models/drafters/

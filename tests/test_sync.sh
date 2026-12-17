@@ -63,6 +63,14 @@ runSync() {
 main() {
     makeStub
     local local_models_before local_models_after
+    # A TEST-NET address routed through the default gateway gives the current
+    # LAN source address without depending on a fixed host/interface.
+    local remote_addr="192.0.2.10" local_ip
+    local_ip="$(ip -4 route get "$remote_addr" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}')"
+    if [[ -z "$local_ip" ]]; then
+        echo "SKIP: no IPv4 route to determine the detected LAN address"
+        exit 0
+    fi
 
     echo "== help and argument checks"
     runSync --help >/dev/null 2>&1
@@ -72,16 +80,16 @@ main() {
     local rc=$?
     check "no host exits 2" "$([[ $rc -eq 2 ]] && echo 1 || echo 0)"
 
-    runSync 192.168.1.26 >/dev/null 2>&1
+    runSync "$remote_addr" >/dev/null 2>&1
     rc=$?
     check "host without a target exits 2" "$([[ $rc -eq 2 ]] && echo 1 || echo 0)"
 
-    runSync 192.168.1.26 --file /etc/hosts >/dev/null 2>&1
+    runSync "$remote_addr" --file /etc/hosts >/dev/null 2>&1
     rc=$?
     check "--file outside HOME is refused" "$([[ $rc -ne 0 ]] && echo 1 || echo 0)"
 
     echo "== dry run changes nothing"
-    runSync 192.168.1.26 --pi --opencode --key --dry-run >/dev/null 2>&1
+    runSync "$remote_addr" --pi --opencode --key --dry-run >/dev/null 2>&1
     rc=$?
     check "dry run exits 0" "$([[ $rc -eq 0 ]] && echo 1 || echo 0)"
     check "dry run creates no remote files" \
@@ -89,19 +97,19 @@ main() {
 
     echo "== real push (detected address, no saving prompt in non-tty)"
     local_models_before="$(sha256sum "$HOME/.pi/agent/models.json" | cut -d' ' -f1)"
-    runSync 192.168.1.26 --pi --opencode --key >/dev/null 2>&1 </dev/null
+    runSync "$remote_addr" --pi --opencode --key >/dev/null 2>&1 </dev/null
     rc=$?
     check "push exits 0" "$([[ $rc -eq 0 ]] && echo 1 || echo 0)"
 
     local remote_models="$REMOTE_HOME/.pi/agent/models.json"
     check "pi models.json arrived" "$([[ -f "$remote_models" ]] && echo 1 || echo 0)"
     check "remote models.json uses the detected LAN address" \
-        "$(grep -q 'http://192.168.1.26:' "$remote_models" 2>/dev/null && ! grep -q '127.0.0.1' "$remote_models" && echo 1 || echo 0)"
+        "$(grep -q "http://$local_ip:" "$remote_models" 2>/dev/null && ! grep -q '127.0.0.1' "$remote_models" && echo 1 || echo 0)"
     check "pi sessions were not sent" "$([[ ! -e "$REMOTE_HOME/.pi/agent/sessions" ]] && echo 1 || echo 0)"
     check "pi auth.json was not sent" "$([[ ! -e "$REMOTE_HOME/.pi/agent/auth.json" ]] && echo 1 || echo 0)"
     check "opencode service.json was not sent" "$([[ ! -e "$REMOTE_HOME/.config/opencode/service.json" ]] && echo 1 || echo 0)"
     check "opencode config arrived with the rewritten address" \
-        "$(grep -q 'http://192.168.1.26:' "$REMOTE_HOME/.config/opencode/opencode.jsonc" 2>/dev/null && echo 1 || echo 0)"
+        "$(grep -q "http://$local_ip:" "$REMOTE_HOME/.config/opencode/opencode.jsonc" 2>/dev/null && echo 1 || echo 0)"
 
     local_models_after="$(sha256sum "$HOME/.pi/agent/models.json" | cut -d' ' -f1)"
     check "local models.json is unchanged" "$([[ "$local_models_before" == "$local_models_after" ]] && echo 1 || echo 0)"
@@ -115,7 +123,7 @@ main() {
 
     echo "== rerun keeps one rc line and backs up replaced files"
     echo '{"stale": true}' >"$remote_models"
-    runSync 192.168.1.26 --pi --key >/dev/null 2>&1 </dev/null
+    runSync "$remote_addr" --pi --key >/dev/null 2>&1 </dev/null
     check "rerun exits 0" "$([[ $? -eq 0 ]] && echo 1 || echo 0)"
     local marker_count
     marker_count="$(grep -c '# llm sync env' "$REMOTE_HOME/.profile")"
@@ -129,7 +137,7 @@ main() {
     # Backup names carry a one-second timestamp; wait so a new backup cannot
     # overwrite an existing one of the same name.
     sleep 1
-    runSync 192.168.1.26 --pi --key >/dev/null 2>&1 </dev/null
+    runSync "$remote_addr" --pi --key >/dev/null 2>&1 </dev/null
     check "repeat sync exits 0" "$([[ $? -eq 0 ]] && echo 1 || echo 0)"
     bak_after="$(ls "$REMOTE_HOME/.pi/agent"/models.json.bak.* 2>/dev/null | wc -l)"
     check "repeat sync with same content adds no backups" "$([[ "$bak_before" == "$bak_after" ]] && echo 1 || echo 0)"
@@ -146,7 +154,7 @@ main() {
     check "rsync connections share the connection" "$([[ "$rsync_lines" == *ControlPath=* ]] && echo 1 || echo 0)"
 
     echo "== saved hosts"
-    runSync host add laptop 192.168.1.26 >/dev/null 2>&1
+    runSync host add laptop "$remote_addr" >/dev/null 2>&1
     check "host add exits 0" "$([[ $? -eq 0 ]] && echo 1 || echo 0)"
     listing="$(runSync host list 2>&1)"
     check "host list shows the host" "$([[ "$listing" == *laptop* ]] && echo 1 || echo 0)"

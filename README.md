@@ -78,7 +78,8 @@ llm version                  Show version and paths
 
 llm devices                  List GPUs and free VRAM
 llm serve                    Run llama-server (OpenAI-compatible API + UI)
-llm serve --all              Serve every installed model profile (router mode)
+llm serve --engine ENGINE    Choose engine: llama.cpp (default), strata, polystrata
+llm serve --all              Serve every llama.cpp profile (router mode)
 llm opencode config          Print an OpenCode provider snippet
 llm opencode merge           Merge it into an existing OpenCode config
 llm pi config                Print a pi provider snippet
@@ -118,6 +119,49 @@ llm opencode merge
 llm pi merge
 llm health
 ```
+
+## Engines
+
+`llama.cpp` is the default engine for `llm serve`. PolyStrata and Strata are
+opt-in through engine profiles or `--engine`:
+
+```bash
+llm serve inkling --background                    # llama.cpp profile (default)
+llm serve --engine polystrata inkling --background
+llm serve inkling@200k --background                # default PolyStrata profile
+```
+
+- Engine profiles are profile variants that set `ENGINE` (for example
+  `config/profiles/Inkling-2-Mini-GSQ-RCO-IQ3_S.200k.sh` sets `ENGINE=polystrata`,
+  `ENGINE_DEFAULT=1`; `.256k.sh` is the explicit 256K max variant) plus
+  `POLYSTRATA_MODEL`/`POLYSTRATA_CONFIG`
+  or `STRATA_MODEL`/`STRATA_CONFIG`. Select them with `@<variant>` or
+  `--engine`: `--engine` first looks for an engine-named variant, then picks the
+  unique profile variant whose `ENGINE` matches. The global default is
+  `DEFAULT_ENGINE` (`llama.cpp`).
+- PolyStrata profiles point at an installed PolyStrata tree (`POLYSTRATA_HOME`,
+  default `~/src/PolyStrata`) and a model config (`POLYSTRATA_MODEL=inkling-iq3_s`
+  uses `$POLYSTRATA_CONFIG_DIR/strata-inkling-iq3_s.json`). The launcher passes
+  host, port, and API key; profile/CLI context or `ENGINE_REASONING_EFFORT`
+  overrides are written to a generated run-config copy under `run/`.
+- PolyStrata/Strata serve one model at a time. Router (`--all`),
+  `--agent`/`--tools`/`--mcp`, GPU tuning flags (`--ngl`, `--device`, split
+  options, `--parallel`), `llm launch`, and `llm bench` remain llama.cpp-only.
+  `llm serve status` and `stop` are engine-aware; stop terminates the whole
+  PolyStrata process group.
+- Strata-engine configs use the same PolyStrata server wrapper
+  (`--engine strata`) via `STRATA_MODEL`/`STRATA_CONFIG`; a standalone Strata
+  desktop install is not wired yet.
+- `llm config check` and `llm health` validate the configured engines and only
+  apply llama.cpp GPU checks to llama.cpp profiles.
+- `llm pi config` / `llm pi merge` group models into one provider per server
+  port: the default port uses `<provider>` (`local`), and profiles with their
+  own `SERVER_PORT` use `<provider>-<port>` (`local-9932`, `local-9933`,
+  `local-9934`), each with its own `baseUrl`. `llm pi run <model>@<variant>`
+  chooses the matching provider automatically. `llm pi merge --prune` replaces
+  the generated providers' model lists with the current ones, removes stale
+  `<provider>` / `<provider>-<port>` providers, and preserves unrelated
+  providers and models; it creates a timestamped backup.
 
 ## Syncing to another machine
 

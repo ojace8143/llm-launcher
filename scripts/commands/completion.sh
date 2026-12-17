@@ -24,7 +24,7 @@ _llm_complete() {
             COMPREPLY=( $(compgen -W "show edit get set unset reset path open check default device split tensor-split main-gpu cuda context ngl threads flash parallel temp top-p extra-args memory host port api-key tools workspace mcp" -- "$cur") )
             ;;
         serve)
-            COMPREPLY=( $(compgen -W "status stop logs restart --background --open --no-open --all --router --agent --tools --no-tools --mcp --sandbox --model --profile --alias --models-max --memory-margin --host --port --api-key --workspace --no-ui --raw --color --no-color --dry-run --device --split-mode --tensor-split --parallel --ctx --ngl" -- "$cur") )
+            COMPREPLY=( $(compgen -W "status stop logs restart --background --open --no-open --all --router --agent --tools --no-tools --mcp --sandbox --model --engine --profile --alias --models-max --memory-margin --host --port --api-key --workspace --no-ui --raw --color --no-color --dry-run --device --split-mode --tensor-split --parallel --ctx --ngl" -- "$cur") )
             ;;
         opencode)
             COMPREPLY=( $(compgen -W "config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output" -- "$cur") )
@@ -91,7 +91,7 @@ _llm() {
                 _values 'models' list default info config add remove download alias aliases
             fi
             ;;
-        serve) _values 'serve' status stop logs restart --background --open --all --router --agent --tools --no-tools --model --profile --alias --models-max --memory-margin --host --port --workspace --mcp --sandbox --no-ui --raw --color --no-color --dry-run ;;
+        serve) _values 'serve' status stop logs restart --background --open --all --router --agent --tools --no-tools --model --engine --profile --alias --models-max --memory-margin --host --port --workspace --mcp --sandbox --no-ui --raw --color --no-color --dry-run ;;
         opencode) _values 'opencode' config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output ;;
         pi) _values 'pi' run config merge --write --merge --yes --dry-run --output --model --provider --name --host --port --max-output --reasoning ;;
         sync) _values 'sync' host --pi --opencode --key --file --server-ip --save --dry-run ;;

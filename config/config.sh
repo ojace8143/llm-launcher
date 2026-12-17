@@ -74,6 +74,17 @@ fi
 : "${PI_PROVIDER_ID:=local}"
 : "${PI_MAX_OUTPUT:=8192}"
 
+# Engines (llama.cpp is the default; strata and polystrata are opt-in)
+: "${DEFAULT_ENGINE:=llama.cpp}"
+: "${POLYSTRATA_HOME:=$HOME/src/PolyStrata}"
+: "${POLYSTRATA_PYTHON:=$POLYSTRATA_HOME/terminal/.venv/bin/python}"
+: "${POLYSTRATA_CONFIG_DIR:=$POLYSTRATA_HOME/terminal}"
+: "${POLYSTRATA_SERVER:=$POLYSTRATA_CONFIG_DIR/serve/server.py}"
+: "${POLYSTRATA_DATA_DIR:=$HOME/src/PolyStrata-data}"
+: "${STRATA_HOME:=}"
+: "${STRATA_BIN:=}"
+: "${STRATA_CONFIG_DIR:=}"
+
 : "${RUN_DIR:=$LLM_HOME/run}"
 : "${LOG_DIR:=$LLM_HOME/logs}"
 

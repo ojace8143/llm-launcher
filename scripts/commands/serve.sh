@@ -8,14 +8,6 @@ server_log_file() { printf '%s/server.log\n' "${LOG_DIR:-$LLM_HOME/logs}"; }
 server_raw_log_file() { printf '%s/server.raw.log\n' "${LOG_DIR:-$LLM_HOME/logs}"; }
 server_fifo_file() { printf '%s/server.log.fifo\n' "${RUN_DIR:-$LLM_HOME/run}"; }
 
-pid_is_llama_server() {
-    local pid="$1"
-    [[ -r "/proc/$pid/cmdline" ]] || return 0
-    local cmdline
-    cmdline="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
-    [[ "$cmdline" == *llama-server* ]]
-}
-
 server_running() {
     local pidfile
     pidfile="$(server_pid_file)"
@@ -24,7 +16,11 @@ server_running() {
     pid="$(cat "$pidfile" 2>/dev/null || true)"
     [[ "$pid" =~ ^[0-9]+$ ]] || return 1
     kill -0 "$pid" 2>/dev/null || return 1
-    pid_is_llama_server "$pid"
+    local engine="llama.cpp"
+    if read_server_meta 2>/dev/null; then
+        engine="${META_ENGINE:-llama.cpp}"
+    fi
+    engine_pid_matches "$engine" "$pid"
 }
 
 server_url() {
@@ -73,17 +69,19 @@ port_in_use() {
 }
 
 wait_for_server() {
-    local url="$1" pid="${2:-}" attempts
+    local url="$1" pid="${2:-}" engine="${3:-llama.cpp}" attempts
     if ! have_cmd curl; then
         err "curl is required to check server readiness"
         return 1
     fi
+    local health_url
+    health_url="$(engine_health_url "$engine" "$url")"
     local timeout="${SERVER_START_TIMEOUT:-180}"
     [[ "$timeout" =~ ^[0-9]+$ ]] || timeout=180
     attempts=$(( (timeout + 1) * 2 ))
     local i
     for (( i = 0; i < attempts; i++ )); do
-        if curl -fsS --max-time 2 "$url/health" >/dev/null 2>&1; then
+        if curl -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
             return 0
         fi
         if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
@@ -96,9 +94,10 @@ wait_for_server() {
 
 write_server_meta() {
     local mode="$1" port="$2" model="$3" url="$4" logfile="$5" rawlog="$6"
-    local profile="${7:-}"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$mode" "$port" "$model" "$url" "$logfile" "$rawlog" "$profile" \
+    local profile="${7:-}" engine="${8:-llama.cpp}"
+    [[ -n "$profile" ]] || profile="-"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$mode" "$port" "$model" "$url" "$logfile" "$rawlog" "$profile" "$engine" \
         >"$(server_meta_file)"
 }
 
@@ -110,11 +109,14 @@ read_server_meta() {
     META_LOG=""
     META_LOG_RAW=""
     META_PROFILE=""
+    META_ENGINE=""
     local metafile
     metafile="$(server_meta_file)"
     [[ -f "$metafile" ]] || return 1
     IFS=$'\t' read -r META_MODE META_PORT META_MODEL META_URL META_LOG META_LOG_RAW \
-        META_PROFILE <"$metafile" || true
+        META_PROFILE META_ENGINE <"$metafile" || true
+    [[ "${META_PROFILE:-}" == "-" ]] && META_PROFILE=""
+    [[ -n "${META_ENGINE:-}" ]] || META_ENGINE="llama.cpp"
     if [[ -z "${META_LOG_RAW:-}" && -n "${META_LOG:-}" ]]; then
         META_LOG_RAW="${META_LOG%.log}.raw.log"
     fi
@@ -151,7 +153,8 @@ cmd_serve_run() {
     local tools_override="" agent_mode="" key_override="" host_override=""
     local port_override="" workspace="${AGENT_WORKSPACE:-$PWD}"
     local sandbox="" mcp_override="" alias_override=""
-    local profile_override=""
+    local profile_override="" engine_arg=""
+    local flag_models_max=0 flag_memory_margin=0
     local models_max="${SERVER_MODELS_MAX:-1}"
     local memory_margin="${SERVER_MEMORY_MARGIN:-0}"
 
@@ -186,12 +189,17 @@ cmd_serve_run() {
                 profile_override="$2"; shift ;;
             --profile=*)
                 profile_override="${1#*=}" ;;
+            --engine)
+                [[ $# -ge 2 ]] || { err "--engine requires a value"; return 2; }
+                engine_arg="$2"; shift ;;
+            --engine=*)
+                engine_arg="${1#*=}" ;;
             --models-max)
                 [[ $# -ge 2 ]] || { err "$1 requires a value"; return 2; }
-                models_max="$2"; shift ;;
+                models_max="$2"; flag_models_max=1; shift ;;
             --memory-margin)
                 [[ $# -ge 2 ]] || { err "$1 requires a value"; return 2; }
-                memory_margin="$2"; shift ;;
+                memory_margin="$2"; flag_memory_margin=1; shift ;;
             --workspace)
                 [[ $# -ge 2 ]] || { err "--workspace requires a value"; return 2; }
                 workspace="$2"; shift ;;
@@ -247,6 +255,14 @@ cmd_serve_run() {
         SERVER_AGENT="false"
     fi
 
+    local engine_arg_canon="" effective_engine=""
+    if [[ -n "$engine_arg" ]]; then
+        engine_arg_canon="$(engine_normalize "$engine_arg")" || {
+            err "Unknown engine: $engine_arg (valid: llama.cpp, strata, polystrata)"
+            return 2
+        }
+    fi
+
     if (( router )); then
         if [[ -n "$model_query" ]]; then
             err "--all cannot be combined with a model name"
@@ -258,6 +274,11 @@ cmd_serve_run() {
         fi
         if [[ -n "$profile_override" ]]; then
             err "--profile only applies to single-model mode; router mode exposes every profile"
+            return 2
+        fi
+        effective_engine="$(engine_resolve "$engine_arg_canon" "")" || return 2
+        if ! engine_supports "$effective_engine" router; then
+            err "Router mode (--all) is only supported with llama.cpp."
             return 2
         fi
     else
@@ -288,10 +309,60 @@ cmd_serve_run() {
             return 1
         }
 
-        PROFILE_VARIANT="$(select_profile_variant "$resolved" "$variant")" || return 1
+        local requested_variant="$variant"
+        if [[ -n "$engine_arg_canon" && -z "$requested_variant" ]]; then
+            local engine_variant
+            engine_variant="$(engine_variant_name "$engine_arg_canon")"
+            if [[ -f "$(profile_path "$resolved" "$engine_variant")" ]]; then
+                requested_variant="$engine_variant"
+            else
+                local -a engine_variants=()
+                mapfile -t engine_variants < <(profile_variants_for_engine "$resolved" "$engine_arg_canon")
+                if (( ${#engine_variants[@]} == 1 )); then
+                    requested_variant="${engine_variants[0]}"
+                elif (( ${#engine_variants[@]} > 1 )); then
+                    local -a default_variants=()
+                    local _ev _is_default
+                    for _ev in "${engine_variants[@]}"; do
+                        _is_default="$(
+                            unset ENGINE ENGINE_DEFAULT
+                            load_profile "$resolved" "$_ev"
+                            printf '%s\n' "${ENGINE_DEFAULT:-0}"
+                        )"
+                        [[ "$_is_default" == "1" || "$_is_default" == "true" ]] && default_variants+=("$_ev")
+                    done
+                    if (( ${#default_variants[@]} == 1 )); then
+                        requested_variant="${default_variants[0]}"
+                    else
+                        err "Multiple profiles use engine $engine_arg_canon for ${resolved##*/}; pass --profile or @<variant>:"
+                        for _ev in "${engine_variants[@]}"; do
+                            err "  $_ev"
+                        done
+                        return 2
+                    fi
+                fi
+            fi
+        fi
+        PROFILE_VARIANT="$(select_profile_variant "$resolved" "$requested_variant")" || return 1
         load_profile "$resolved"
+        effective_engine="$(engine_resolve "$engine_arg_canon" "${ENGINE:-}")" || return 2
+        if [[ -n "$engine_arg_canon" && "$effective_engine" != "$engine_arg_canon" ]]; then
+            err "Profile for ${resolved##*/} uses engine '$effective_engine', not '$engine_arg_canon'."
+            err "Create config/profiles/<model>.$(engine_variant_name "$engine_arg_canon").sh or use --engine $effective_engine."
+            return 1
+        fi
         apply_cli_overrides
-        validate_gpu_config || return 1
+        [[ -n "$host_override" ]] && SERVER_HOST="$host_override"
+        [[ -n "$port_override" ]] && SERVER_PORT="$port_override"
+        [[ -n "$key_override" ]] && SERVER_API_KEY="$key_override"
+        [[ -n "$tools_override" ]] && SERVER_TOOLS="$tools_override"
+        [[ -n "$agent_mode" ]] && SERVER_AGENT="$agent_mode"
+        [[ -n "$mcp_override" ]] && MCP_CONFIG="$mcp_override"
+        if (( no_tools )); then
+            SERVER_TOOLS=""
+            SERVER_AGENT="false"
+        fi
+        engine_validate_profile "$effective_engine" "$resolved" "$PROFILE_VARIANT" || return 1
 
         model_id="${alias_override:-$(alias_for_model "$resolved")}"
         if [[ -n "$alias_override" ]] && ! _alias_valid "$alias_override"; then
@@ -305,7 +376,7 @@ cmd_serve_run() {
         fi
         model_desc="$model_id ($resolved)"
     else
-        validate_gpu_config || return 1
+        engine_validate_profile "$effective_engine" "" "" || return 1
         validate_aliases || return 1
         local model_count
         model_count="$(list_models | wc -l | tr -d ' ')"
@@ -327,6 +398,42 @@ cmd_serve_run() {
         esac
     fi
 
+    if [[ "$effective_engine" != "llama.cpp" ]]; then
+        if [[ "${SERVER_AGENT:-false}" == "true" || -n "${SERVER_TOOLS:-}" || -n "${MCP_CONFIG:-}" ]]; then
+            err "Agent/tools/MCP options are only supported with llama.cpp (engine: $effective_engine)."
+            return 2
+        fi
+        if [[ -n "$sandbox" ]]; then
+            err "--sandbox is only supported with llama.cpp (engine: $effective_engine)."
+            return 2
+        fi
+        if (( no_ui )); then
+            err "--no-ui is only supported with llama.cpp (engine: $effective_engine)."
+            return 2
+        fi
+        if (( flag_models_max )); then
+            err "--models-max is only supported with llama.cpp (engine: $effective_engine)."
+            return 2
+        fi
+        if (( flag_memory_margin )); then
+            err "--memory-margin is only supported with llama.cpp (engine: $effective_engine)."
+            return 2
+        fi
+        local _llama_key _llama_opt
+        for _llama_key in NGL DEVICE SPLIT_MODE TENSOR_SPLIT PARALLEL; do
+            [[ -n "${CLI_OVERRIDES[$_llama_key]+x}" ]] || continue
+            case "$_llama_key" in
+                NGL) _llama_opt="--ngl" ;;
+                DEVICE) _llama_opt="--device" ;;
+                SPLIT_MODE) _llama_opt="--split-mode" ;;
+                TENSOR_SPLIT) _llama_opt="--tensor-split" ;;
+                PARALLEL) _llama_opt="--parallel" ;;
+            esac
+            err "$_llama_opt is only supported with llama.cpp (engine: $effective_engine)."
+            return 2
+        done
+    fi
+
     if [[ ! "${SERVER_PORT:-}" =~ ^[0-9]+$ ]] ||
         (( SERVER_PORT < 1 || SERVER_PORT > 65535 )); then
         err "Invalid SERVER_PORT: ${SERVER_PORT:-unset}"
@@ -336,9 +443,7 @@ cmd_serve_run() {
         err "SERVER_HOST=$SERVER_HOST is not loopback; set SERVER_API_KEY first."
         return 1
     fi
-    if [[ ! -x "${LLAMA_SERVER_BIN:-}" ]]; then
-        err "llama-server not found: ${LLAMA_SERVER_BIN:-unset}"
-        err "Rebuild llama.cpp with ./setup.sh"
+    if ! engine_precheck "$effective_engine"; then
         return 1
     fi
     if [[ -n "$MCP_CONFIG" && ! -f "$MCP_CONFIG" ]]; then
@@ -368,25 +473,19 @@ cmd_serve_run() {
     preset_path="$(server_preset_file)"
 
     local -a args=()
+    # shellcheck disable=SC2034  # read by engine adapters
+    ENGINE_WORKSPACE="$workspace"
+    # shellcheck disable=SC2034
+    ENGINE_DRY_RUN="$dry_run"
     if (( router )); then
-        # Runtime settings belong in the generated preset. Passing them on the
-        # router command line would override every per-model profile.
-        args+=(--host "${SERVER_HOST:-127.0.0.1}" --port "${SERVER_PORT:-9931}")
-        [[ -n "${SERVER_API_KEY:-}" ]] && args+=(--api-key "$SERVER_API_KEY")
-        if [[ "${SERVER_AGENT:-false}" == "true" ]]; then
-            args+=(--agent)
-        elif [[ -n "${SERVER_TOOLS:-}" ]]; then
-            args+=(--tools "$SERVER_TOOLS")
-        fi
-        [[ -n "${MCP_CONFIG:-}" ]] && args+=(--mcp-servers-config "$MCP_CONFIG")
-        args+=(--models-preset "$preset_path" --models-max "$models_max" --models-autoload)
-        (( memory_margin > 0 )) && args+=(--models-memory-margin "$memory_margin")
+        engine_prepare_router "$effective_engine" args "$preset_path" "$models_max" "$memory_margin" || return 1
     else
-        build_server_args args "$resolved"
-        args+=(--alias "$model_id")
+        engine_prepare_serve "$effective_engine" args "$resolved" "$model_id" || return 1
     fi
-    (( no_ui )) && args+=(--no-webui)
-    [[ -n "$sandbox" ]] && args+=(--tools-runtime "$sandbox")
+    if [[ "$effective_engine" == "llama.cpp" ]]; then
+        (( no_ui )) && args+=(--no-webui)
+        [[ -n "$sandbox" ]] && args+=(--tools-runtime "$sandbox")
+    fi
 
     if (( dry_run )); then
         if (( router )); then
@@ -401,8 +500,12 @@ cmd_serve_run() {
             printf '\n'
             rm -f "$preview"
         fi
-        printf 'cd %q && ' "$workspace"
-        print_argv "$LLAMA_SERVER_BIN" "${args[@]}"
+        printf 'cd %q && ' "${ENGINE_CWD:-$workspace}"
+        if (( ${#ENGINE_ENV[@]} > 0 )); then
+            print_argv env "${ENGINE_ENV[@]}" "$ENGINE_CMD" "${args[@]}"
+        else
+            print_argv "$ENGINE_CMD" "${args[@]}"
+        fi
         return 0
     fi
 
@@ -432,6 +535,7 @@ cmd_serve_run() {
 
     section "Server"
     info "Mode:  $([[ $router -eq 1 ]] && echo router || echo single)"
+    info "Engine: $effective_engine"
     if (( router )); then
         info "Models: $model_desc (max loaded: $models_max)"
         info "Preset: $preset_path"
@@ -439,6 +543,9 @@ cmd_serve_run() {
         info "Model: $resolved"
         info "Alias: $model_id"
         [[ -n "${PROFILE_VARIANT:-}" ]] && info "Profile: $PROFILE_VARIANT"
+        if [[ "$effective_engine" != "llama.cpp" && -n "${ENGINE_INFO:-}" ]]; then
+            info "Config:  $ENGINE_INFO"
+        fi
     fi
     info "URL:   $url"
     if [[ "${SERVER_AGENT:-false}" == "true" ]]; then
@@ -489,30 +596,45 @@ cmd_serve_run() {
     fi
     filter_pid=$!
 
+    local mode_label
+    mode_label="$([[ $router -eq 1 ]] && echo router || echo single)"
+
     if (( background )); then
         (
-            cd "$workspace" || exit 1
-            if have_cmd nohup; then
-                exec nohup "$LLAMA_SERVER_BIN" "${args[@]}"
+            cd "${ENGINE_CWD:-$workspace}" || exit 1
+            if (( ENGINE_USE_PROCESS_GROUP )) && have_cmd setsid; then
+                if [[ ${#ENGINE_ENV[@]} -gt 0 ]]; then
+                    exec setsid env "${ENGINE_ENV[@]}" "$ENGINE_CMD" "${args[@]}"
+                else
+                    exec setsid "$ENGINE_CMD" "${args[@]}"
+                fi
+            elif have_cmd nohup; then
+                if [[ ${#ENGINE_ENV[@]} -gt 0 ]]; then
+                    exec nohup env "${ENGINE_ENV[@]}" "$ENGINE_CMD" "${args[@]}"
+                else
+                    exec nohup "$ENGINE_CMD" "${args[@]}"
+                fi
             else
-                exec "$LLAMA_SERVER_BIN" "${args[@]}"
+                if [[ ${#ENGINE_ENV[@]} -gt 0 ]]; then
+                    exec env "${ENGINE_ENV[@]}" "$ENGINE_CMD" "${args[@]}"
+                else
+                    exec "$ENGINE_CMD" "${args[@]}"
+                fi
             fi
         ) >"$fifo" 2>&1 &
         local pid=$!
         printf '%s\n' "$pid" >"$pidfile"
-        write_server_meta "$([[ $router -eq 1 ]] && echo router || echo single)" \
+        write_server_meta "$mode_label" \
             "$SERVER_PORT" "$model_desc" "$url" "$logfile" "$rawlog" \
-            "${PROFILE_VARIANT:-}"
+            "${PROFILE_VARIANT:-}" "$effective_engine"
         info "Started in background (PID $pid)"
 
-        if wait_for_server "$url" "$pid"; then
+        if wait_for_server "$url" "$pid" "$effective_engine"; then
             info "Server is ready."
             (( open_browser )) && open_url "$url"
         else
             err "Server did not become ready. Check $rawlog"
-            if kill -0 "$pid" 2>/dev/null; then
-                kill "$pid" 2>/dev/null || true
-            fi
+            engine_stop_process "$effective_engine" "$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
             clear_server_state
             tail -n 20 "$rawlog" >&2 2>/dev/null || true
             return 1
@@ -520,17 +642,29 @@ cmd_serve_run() {
         return 0
     fi
 
-    cd "$workspace" || die "Unable to cd to $workspace"
-    "$LLAMA_SERVER_BIN" "${args[@]}" >"$fifo" 2>&1 &
+    cd "${ENGINE_CWD:-$workspace}" || die "Unable to cd to ${ENGINE_CWD:-$workspace}"
+    if (( ENGINE_USE_PROCESS_GROUP )) && have_cmd setsid; then
+        if [[ ${#ENGINE_ENV[@]} -gt 0 ]]; then
+            setsid env "${ENGINE_ENV[@]}" "$ENGINE_CMD" "${args[@]}" >"$fifo" 2>&1 &
+        else
+            setsid "$ENGINE_CMD" "${args[@]}" >"$fifo" 2>&1 &
+        fi
+    else
+        if [[ ${#ENGINE_ENV[@]} -gt 0 ]]; then
+            env "${ENGINE_ENV[@]}" "$ENGINE_CMD" "${args[@]}" >"$fifo" 2>&1 &
+        else
+            "$ENGINE_CMD" "${args[@]}" >"$fifo" 2>&1 &
+        fi
+    fi
     local fg_pid=$!
     printf '%s\n' "$fg_pid" >"$pidfile"
-    write_server_meta "$([[ $router -eq 1 ]] && echo router || echo single)" \
+    write_server_meta "$mode_label" \
         "$SERVER_PORT" "$model_desc" "$url" "$logfile" "$rawlog" \
-        "${PROFILE_VARIANT:-}"
+        "${PROFILE_VARIANT:-}" "$effective_engine"
 
     foreground_cleanup() {
         trap - INT TERM EXIT
-        kill "$fg_pid" 2>/dev/null || true
+        engine_stop_process "$effective_engine" "$fg_pid" 2>/dev/null || kill "$fg_pid" 2>/dev/null || true
         wait "$fg_pid" 2>/dev/null || true
         wait "$filter_pid" 2>/dev/null || true
         rm -f "$fifo"
@@ -538,7 +672,7 @@ cmd_serve_run() {
     }
     trap foreground_cleanup INT TERM EXIT
 
-    if wait_for_server "$url" "$fg_pid"; then
+    if wait_for_server "$url" "$fg_pid" "$effective_engine"; then
         info "Server is ready."
         (( open_browser )) && open_url "$url"
     else
@@ -579,17 +713,10 @@ cmd_serve_stop() {
 
     local pid
     pid="$(cat "$pidfile")"
+    read_server_meta || true
+    local engine="${META_ENGINE:-llama.cpp}"
     info "Stopping server (PID $pid)..."
-    kill "$pid" 2>/dev/null || true
-    local i
-    for (( i = 0; i < 60; i++ )); do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 0.5
-    done
-    if kill -0 "$pid" 2>/dev/null; then
-        warn "Server did not stop; sending SIGKILL"
-        kill -9 "$pid" 2>/dev/null || true
-    fi
+    engine_stop_process "$engine" "$pid" || true
     clear_server_state
     info "Server stopped"
 }
@@ -602,11 +729,14 @@ cmd_serve_status() {
         local pid
         pid="$(cat "$(server_pid_file)")"
         info "Running (PID $pid)"
+        info "Engine: ${META_ENGINE:-llama.cpp}"
         [[ -n "${META_MODE:-}" ]] && info "Mode: ${META_MODE}"
         [[ -n "${META_MODEL:-}" ]] && info "Model: ${META_MODEL}"
         [[ -n "${META_PROFILE:-}" ]] && info "Profile: ${META_PROFILE}"
         info "URL: ${META_URL:-$(server_url)}"
-        if have_cmd curl && curl -fsS --max-time 2 "${META_URL:-$(server_url)}/health" >/dev/null 2>&1; then
+        local health_url
+        health_url="$(engine_health_url "${META_ENGINE:-llama.cpp}" "${META_URL:-$(server_url)}")"
+        if have_cmd curl && curl -fsS --max-time 2 "$health_url" >/dev/null 2>&1; then
             info "Health: ok"
         else
             warn "Health endpoint not responding"
@@ -697,20 +827,23 @@ help_serve() {
     cat <<EOF
 ${BOLD}llm serve${NC} [options]
 
-Run llama-server with the configured model, multi-GPU settings, and server
-options.
+Run the configured model with llama.cpp (default), or opt into PolyStrata or
+Strata with --engine or an engine profile variant.
 
 ${BOLD}Lifecycle${NC}
   llm serve                     Run the default model in the foreground
-  llm serve <model>             Run one model in the foreground
+  llm serve <model>             Run one model in the foreground (llama.cpp)
   llm serve <model>@<variant>   Run one named profile, e.g. bonsai@92k
+  llm serve inkling@200k        Run the default PolyStrata 200K Inkling profile
+  llm serve --engine polystrata <model>
+                                Explicit engine (llama.cpp, strata, polystrata)
   llm serve <model> --profile V Run a named profile
-  llm serve --all               Expose every installed model profile (router)
+  llm serve --all               Expose every installed model profile (router; llama.cpp only)
   llm serve --background        Run in the background
-  llm serve status              Show PID, mode, and health
+  llm serve status              Show PID, engine, mode, and health
   llm serve stop                Stop the background server
   llm serve logs [-f]           Show the clean server log
-  llm serve logs --raw          Show the raw llama.cpp log
+  llm serve logs --raw          Show the raw server log
   llm serve logs --color=always Force color (auto by default)
   llm serve logs --no-color     Disable color
   llm serve restart             Restart with the same arguments
@@ -721,8 +854,9 @@ live view no matter how the server was started.
 
 ${BOLD}Options${NC}
   --model NAME                  Model to serve (default: DEFAULT_MODEL)
+  --engine ENGINE               Engine: llama.cpp (default), strata, polystrata
   --profile NAME                Named profile for single-model mode
-  --all, --router               Router mode: load models on demand
+  --all, --router               Router mode: load models on demand (llama.cpp)
   --alias NAME                  API model ID for single-model mode
   --models-max N                Max router models loaded at once (default: 1)
   --memory-margin MIB           Keep this much device memory free in router mode
@@ -730,29 +864,37 @@ ${BOLD}Options${NC}
   --port PORT                   Bind port (default: 9931)
   --api-key KEY                 Require an API key
   --workspace DIR               CWD for tool operations
-  --agent                       Enable all built-in tools
-  --tools LIST                  Enable specific tools
+  --agent                       Enable all built-in tools (llama.cpp)
+  --tools LIST                  Enable specific tools (llama.cpp)
   --no-tools                    Disable built-in tools (recommended for OpenCode)
-  --mcp FILE                    MCP servers config (Cursor-compatible)
-  --sandbox IMAGE               docker:<image> or podman:<image>
-  --no-ui                       Disable the Web UI
+  --mcp FILE                    MCP servers config (llama.cpp)
+  --sandbox IMAGE               docker:<image> or podman:<image> (llama.cpp)
+  --no-ui                       Disable the Web UI (llama.cpp)
   --open                        Open the Web UI in a browser
   --background, -b              Run in the background
-  --raw                         Show raw llama.cpp output (clean by default)
+  --raw                         Show raw server output (clean by default)
   --dry-run                     Print the command instead of running it
   -c, --ctx N                   Override context size
-      --ngl N                   Override GPU layers
-      --device LIST             Override devices
-      --split-mode MODE         none | layer | row | tensor
-      --tensor-split LIST       e.g. 3,1
-      --parallel N              Server slots
+      --ngl N                   Override GPU layers (llama.cpp)
+      --device LIST             Override devices (llama.cpp)
+      --split-mode MODE         none | layer | row | tensor (llama.cpp)
+      --tensor-split LIST       e.g. 3,1 (llama.cpp)
+      --parallel N              Server slots (llama.cpp)
       --no-memory               Disable long-term memory
 
 ${DIM}Router mode reads per-model context and GPU settings from
 config/profiles/<model>.sh. Edit them with 'llm models config'. Server options
 such as host, port, and tools remain global. Configure aliases with
 'llm models alias' and generate providers with 'llm opencode config' or
-'llm pi config'.${NC}
+'llm pi config'.
+
+Engine profiles set ENGINE=... in a profile variant (for example
+Inkling-2-Mini-GSQ-RCO-IQ3_S.200k.sh sets ENGINE=polystrata and ENGINE_DEFAULT=1;
+.256k.sh is the max variant). --engine picks an
+engine-named variant or the unique variant whose ENGINE matches; @<variant>
+selects explicitly. PolyStrata profiles read the engine config named by
+POLYSTRATA_MODEL/POLYSTRATA_CONFIG; llama.cpp stays the default engine. Router,
+tools, launch, and bench remain llama.cpp-only.${NC}
 
 ${DIM}The server binds to loopback. Set SERVER_API_KEY before exposing it.${NC}
 EOF
