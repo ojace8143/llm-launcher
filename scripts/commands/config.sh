@@ -292,6 +292,12 @@ _validate_set() {
                 *) err "FLASH_ATTN must be on, off, or auto"; return 2 ;;
             esac
             ;;
+        PI_REASONING)
+            case "$value" in
+                true|false|1|0|on|off) ;;
+                *) err "PI_REASONING must be true or false"; return 2 ;;
+            esac
+            ;;
         FIT)
             case "$value" in
                 ""|on|off) ;;

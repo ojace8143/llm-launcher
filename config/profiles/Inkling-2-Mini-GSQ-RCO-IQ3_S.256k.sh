@@ -12,3 +12,5 @@ ENGINE="polystrata"
 POLYSTRATA_MODEL="inkling-iq3_s"
 CONTEXT_SIZE="262144"
 SERVER_PORT=9934
+# PolyStrata accepts reasoning_effort; expose all thinking levels in pi.
+PI_REASONING=true

@@ -62,6 +62,21 @@ pi_entry_port() {
     )
 }
 
+# Whether a profile marks its model as reasoning-capable for pi.
+pi_entry_reasoning() {
+    local model="$1" variant="$2" value
+    value="$(
+        unset PI_REASONING
+        PROFILE_VARIANT="$variant"
+        load_profile "$model" "$variant" >/dev/null 2>&1 || exit 0
+        printf '%s' "${PI_REASONING:-}"
+    )"
+    case "$value" in
+        1|true|TRUE|yes|YES|on|ON) printf '1\n' ;;
+        *) printf '0\n' ;;
+    esac
+}
+
 pi_existing_config_path() {
     local path
     path="$(pi_default_config_path)"
@@ -544,16 +559,18 @@ pi_render_config() {
         return 1
     }
 
-    local -a ids=() displays=() contexts=() ports=()
-    local id display context resolved variant port
+    local -a ids=() displays=() contexts=() ports=() reasonings=()
+    local id display context resolved variant port entry_reasoning
     while IFS=$'\t' read -r id display context resolved variant _; do
         [[ -n "$id" ]] || continue
         port="$(pi_entry_port "$resolved" "$variant" "$default_port")" || port="$default_port"
         [[ "$port" =~ ^[0-9]+$ ]] || port="$default_port"
+        entry_reasoning="$(pi_entry_reasoning "$resolved" "$variant")"
         ids+=("$id")
         displays+=("$display")
         contexts+=("$context")
         ports+=("$port")
+        reasonings+=("$entry_reasoning")
     done <<<"$entries"
 
     local -a group_ports=()
@@ -574,7 +591,7 @@ pi_render_config() {
     printf '  "providers": {\n'
 
     local first_provider=1 provider_id provider_display group_port i first_model
-    local output_limit context_limit context_cap
+    local output_limit context_limit context_cap model_reasoning model_level_map
     for group_port in "${group_ports[@]}"; do
         (( first_provider )) || printf ',\n'
         first_provider=0
@@ -606,8 +623,28 @@ pi_render_config() {
             printf '        {\n'
             printf '          "id": "%s",\n' "$(pi_json_escape "${ids[$i]}")"
             printf '          "name": "%s",\n' "$(pi_json_escape "${displays[$i]}")"
+            model_reasoning=0
+            model_level_map=0
             if (( reasoning )); then
+                model_reasoning=1
+            fi
+            if [[ "${reasonings[$i]}" == "1" ]]; then
+                model_reasoning=1
+                model_level_map=1
+            fi
+            if (( model_reasoning )); then
                 printf '          "reasoning": true,\n'
+            fi
+            if (( model_level_map )); then
+                printf '          "thinkingLevelMap": {\n'
+                printf '            "off": "none",\n'
+                printf '            "minimal": "minimal",\n'
+                printf '            "low": "low",\n'
+                printf '            "medium": "medium",\n'
+                printf '            "high": "high",\n'
+                printf '            "xhigh": "xhigh",\n'
+                printf '            "max": "max"\n'
+                printf '          },\n'
             fi
             printf '          "input": ["text"]'
             output_limit="$max_output"
@@ -764,6 +801,11 @@ ${BOLD}Per-model pi flags${NC}
     PI_ARGS="--exclude-tools SubagentWorkflow,Agent,get_subagent_result"
   Set it with 'llm models config <model>@<variant> set PI_ARGS ...'.
   'llm pi run <model>' applies it; 'llm pi run <model> -- <args>' adds more.
+
+  PI_REASONING=true in a profile marks that model as reasoning-capable in
+  generated pi config, with off/none plus minimal through max levels:
+    llm models config inkling@200k set PI_REASONING true
+  Set it only when the server accepts reasoning_effort for that model.
 
 ${DIM}pi reads providers from ~/.pi/agent/models.json. Each model is listed
 explicitly with its server alias, context window, and output limit. Models

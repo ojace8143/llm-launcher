@@ -29,6 +29,15 @@ assert any(m["id"] == "qwen4.72k" for m in p["local-9932"]["models"])
 assert [m["id"] for m in p["local-9933"]["models"]] == ["inkling"]
 assert p["local-9934"]["baseUrl"] == "http://127.0.0.1:9934/v1"
 assert sorted(m["id"] for m in p["local-9934"]["models"]) == ["inkling.200k", "inkling.256k"]
+by_id = {m["id"]: m for m in p["local-9934"]["models"]}
+for mid in ("inkling.200k", "inkling.256k"):
+    assert by_id[mid]["reasoning"] is True
+    assert by_id[mid]["thinkingLevelMap"] == {
+        "off": "none", "minimal": "minimal", "low": "low",
+        "medium": "medium", "high": "high", "xhigh": "xhigh",
+        "max": "max",
+    }
+assert "reasoning" not in p["local-9933"]["models"][0]
 PY
 if (( $? == 0 )); then pass "config groups providers by port"; else fail "config groups providers by port"; fi
 
@@ -66,6 +75,7 @@ ids = [m["id"] for m in p["local"]["models"]]
 assert all(i not in ids for i in ("Inkling-2-Mini-UD-IQ4_XS", "inkling.polystrata", "qwen4"))
 assert all(i in ids for i in ("bonsai27b.52k", "bonsai27b.64k", "bonsai27b.92k"))
 assert sorted(m["id"] for m in p["local-9934"]["models"]) == ["inkling.200k", "inkling.256k"]
+assert all(m.get("reasoning") is True for m in p["local-9934"]["models"])
 PY
 if (( $? == 0 )); then pass "prune cleans generated provider and preserves unrelated providers"; else fail "prune cleans generated provider and preserves unrelated providers"; fi
 if compgen -G "$TMP/existing.json.bak.*" >/dev/null; then pass "merge creates a backup"; else fail "merge creates a backup"; fi
